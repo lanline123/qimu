@@ -331,6 +331,10 @@ pub(crate) struct PendingShow {
     /// instant would count idle browsing time as queueing.
     queued_at: Instant,
     request: Arc<BarShow>,
+    /// The pending wait already took the window fullscreen
+    /// (black, no loading UI — user ruling 2026-12-23); the
+    /// landing must hand fullscreen back when no show adopts.
+    entered_fullscreen: bool,
     cancelled: Arc<AtomicBool>,
     rx: mpsc::Receiver<(ShowModelStore, PreparedResult)>,
 }
@@ -581,30 +585,30 @@ impl App {
     }
 
     pub(crate) fn poll_bar_show(&mut self, ui: &mut egui::Ui) {
-        let Some(pending) = self.pending_show.take() else {
+        let Some(mut pending) = self.pending_show.take() else {
             return;
         };
         let ctx = ui.ctx().clone();
-        let request = &pending.request;
+        // No loading screen (user ruling 2026-12-23): the click
+        // goes straight to a fullscreen black frame and the
+        // first slide replaces it when preparation lands. No
+        // spinner, no text, no cancel button; Escape still
+        // cancels the wait. Presenter mode shares this seat, so
+        // its audience window behaves identically.
+        if !pending.entered_fullscreen
+            && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            pending.entered_fullscreen = true;
+        }
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
         // The receiver belongs only to this opening. A cancelled worker
         // cannot start playback, even after an immediate retry.
-        let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0, palette_color(PANEL_BG));
-        egui::Area::new(egui::Id::unique("show-loading"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(&ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 36.0).clamp(140.0, 360.0));
-                ui.vertical_centered(|ui| {
-                    ui.add(egui::Spinner::new().size(27.0).color(ACCENT));
-                    ui.add_space(10.0);
-                    ui.label(dialog_title_text(tr("正在准备放映…")));
-                    ui.add(egui::Label::new(title_note_text(&request.title)).truncate());
-                    ui.add_space(12.0);
-                    cancel |= btn_default(ui, tr("取消")).clicked();
-                });
-            });
-        if cancel {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if pending.entered_fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
             ctx.request_repaint();
             return;
         }
@@ -645,6 +649,17 @@ impl App {
                     request.mode,
                     request.from,
                 );
+                // The retry inherits the black fullscreen wait;
+                // exiting and re-entering would flash the desktop.
+                if pending.entered_fullscreen {
+                    if let Some(next) = self.pending_show.as_mut() {
+                        next.entered_fullscreen = true;
+                    } else if self.view_slots.show.is_none() {
+                        if let Some(ctx) = &self.egui_ctx {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                        }
+                    }
+                }
                 return;
             }
         }
@@ -696,6 +711,14 @@ impl App {
             }
             Ok(false) => request.fallback(self, ui),
         }
+        // The black wait took fullscreen before any show existed;
+        // if the landing (or its fallback) adopted no show, give
+        // the window back instead of stranding it fullscreen.
+        if pending.entered_fullscreen && self.view_slots.show.is_none() {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+        }
     }
 }
 
@@ -735,6 +758,7 @@ impl PendingShow {
             rx,
             speculative,
             preload_hit: false,
+            entered_fullscreen: false,
             queued_at: Instant::now(),
         })
     }
