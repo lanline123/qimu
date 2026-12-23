@@ -39,6 +39,10 @@
 
 mod stage;
 pub(crate) use stage::FALLBACK as SHOW_MATTE;
+/// The first-frame reveal seat shared with the pending wait
+/// (prepare.rs): one duration, easing, blur and matte for the
+/// fade-in half and the crossfade-out half.
+pub(crate) use stage::{blurred_preview, ease_out_cubic, preview_matte, REVEAL_DURATION};
 
 use base64::Engine as _;
 use deckcraft_engine::Session;
@@ -302,9 +306,20 @@ impl HostedShow {
         })
     }
 
-    pub fn set_start_preview(&mut self, from: usize, preview: Option<egui::ColorImage>) {
+    /// Hand the stage its first-frame picture. `presented_alpha`
+    /// is the opacity the pending wait had already faded the
+    /// picture to when the guest landed, so the reveal
+    /// crossfade continues from exactly there; `None` (the
+    /// picture was never presented) arms it fully opaque.
+    pub fn set_start_preview(
+        &mut self,
+        from: usize,
+        preview: Option<egui::ColorImage>,
+        presented_alpha: Option<f32>,
+    ) {
         if self.app.show_slide() == Some(from) {
             self.stage.preview = preview;
+            self.stage.preview_from_alpha = presented_alpha;
         }
     }
 

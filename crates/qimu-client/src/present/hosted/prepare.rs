@@ -477,8 +477,18 @@ pub(crate) struct PendingShow {
     /// is never taken over or handed back. The landing
     /// must return the window when no show adopts.
     entered_fullscreen: bool,
-    /// The presented early first frame, once drawn.
+    /// The presented early first frame, once drawn. The
+    /// texture is the downsampled (blurred) picture: it fades
+    /// in over its own average colour at the fullscreen
+    /// switch, and the stage later crossfades the same
+    /// blurred picture out over the guest's sharp frame
+    /// (user ruling 2026-12-23, blur-to-clear reveal).
     preview_texture: Option<egui::TextureHandle>,
+    preview_matte: egui::Color32,
+    /// First frame the picture was presented; the fade-in
+    /// clock. Inherited whole by a speculative retry, like
+    /// the picture itself, so neither restarts.
+    preview_shown_at: Option<Instant>,
     preview_frame_logged: bool,
     cancelled: Arc<AtomicBool>,
     rx: mpsc::Receiver<(ShowModelStore, PreparedResult)>,
@@ -780,9 +790,15 @@ impl App {
                 // leave the host page up.
                 if pending.preview_texture.is_none() {
                     if let Ok((image, _slide_size)) = pending.preview_rx.try_recv() {
+                        // Downsampled once, here: the LINEAR
+                        // upscale is the blur the reveal later
+                        // sharpens out of, and the matte is the
+                        // picture's own average colour.
+                        let blurred = crate::hosted_show::blurred_preview(&image);
+                        pending.preview_matte = crate::hosted_show::preview_matte(&blurred);
                         pending.preview_texture = Some(ctx.load_texture(
                             "show-first-frame",
-                            image,
+                            blurred,
                             egui::TextureOptions::LINEAR,
                         ));
                     }
@@ -809,17 +825,35 @@ impl App {
                         pending.queued_at.elapsed().as_millis()
                     ));
                 }
+                // Fade the blurred first frame in over its own
+                // average colour (2026-12-23): the fullscreen
+                // switch and the native resize land while the
+                // picture is still soft and translucent, so
+                // neither reads as a flash. The landing hands
+                // this opacity to the stage reveal, which
+                // crossfades the same picture out over the
+                // sharp guest frame.
+                let shown_at = *pending.preview_shown_at.get_or_insert_with(Instant::now);
+                let alpha = crate::hosted_show::ease_out_cubic(
+                    shown_at.elapsed().as_secs_f32()
+                        / crate::hosted_show::REVEAL_DURATION.as_secs_f32(),
+                );
                 let full = ui.max_rect();
-                ui.painter().rect_filled(full, 0, egui::Color32::BLACK);
-                // Stretch to fill, same as the live show.
+                ui.painter().rect_filled(full, 0, pending.preview_matte);
+                // Stretch to fill, same as the live show and
+                // the reveal overlay: one geometry throughout.
                 ui.painter().image(
                     texture.id(),
                     full,
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
+                    egui::Color32::WHITE.gamma_multiply(alpha),
                 );
                 self.pending_show = Some(pending);
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                if alpha < 1.0 {
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                }
                 return PendingPoll::Presented;
             }
             Err(mpsc::TryRecvError::Disconnected) => Err(crate::tr("放映准备线程已退出").into()),
@@ -860,6 +894,8 @@ impl App {
                 if let Some(next) = self.pending_show.as_mut() {
                     next.entered_fullscreen = pending.entered_fullscreen;
                     next.preview_texture = pending.preview_texture.take();
+                    next.preview_matte = pending.preview_matte;
+                    next.preview_shown_at = pending.preview_shown_at;
                     next.preview_frame_logged = pending.preview_frame_logged;
                     next.queued_at = pending.queued_at;
                 } else if pending.entered_fullscreen && self.view_slots.show.is_none() {
@@ -872,6 +908,11 @@ impl App {
         }
         let queue_ms = pending.queued_at.elapsed().as_millis();
         let preload_hit = pending.preload_hit;
+        // The reveal handover: the opacity the first frame
+        // had faded to by the landing (None when it was never
+        // presented — a ready preload adopted in the click
+        // frame arms the reveal fully opaque instead).
+        let presented_alpha = pending.preview_alpha();
         let mut adopted: Option<(usize, ShowTimings, u128)> = None;
         let result = result.and_then(|ready| {
             let Some(ready) = ready else { return Ok(false) };
@@ -885,8 +926,13 @@ impl App {
             } else {
                 request.from
             };
-            let adopt_ms =
-                self.adopt_prepared_show(&request.title, ready.prepared, request.mode, from)?;
+            let adopt_ms = self.adopt_prepared_show(
+                &request.title,
+                ready.prepared,
+                request.mode,
+                from,
+                presented_alpha,
+            )?;
             adopted = Some((pages, timings, adopt_ms));
             Ok(true)
         });
@@ -932,6 +978,19 @@ impl App {
 }
 
 impl PendingShow {
+    /// The first frame's current fade-in opacity, when it has
+    /// been presented. Handed to the stage reveal at the
+    /// landing so the crossfade to the sharp guest frame
+    /// continues from exactly this opacity.
+    fn preview_alpha(&self) -> Option<f32> {
+        self.preview_shown_at.map(|shown| {
+            crate::hosted_show::ease_out_cubic(
+                shown.elapsed().as_secs_f32()
+                    / crate::hosted_show::REVEAL_DURATION.as_secs_f32(),
+            )
+        })
+    }
+
     fn spawn(
         local: Arc<local_store::LocalStore>,
         request: BarShow,
@@ -977,6 +1036,8 @@ impl PendingShow {
             preload_hit: false,
             entered_fullscreen: false,
             preview_texture: None,
+            preview_matte: egui::Color32::BLACK,
+            preview_shown_at: None,
             preview_frame_logged: false,
             preview_rx,
             queued_at: Instant::now(),

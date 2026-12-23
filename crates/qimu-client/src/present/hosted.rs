@@ -247,18 +247,24 @@ impl App {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
         let prepared = PreparedShow::build(&mut self.show_models, spec, &|| false)?;
-        self.adopt_prepared_show(title, prepared, mode, from).map(|_| ())
+        self.adopt_prepared_show(title, prepared, mode, from, None)
+            .map(|_| ())
     }
 
     /// Adopt a prepared deck into a fresh guest; returns the
     /// adopt segment's milliseconds (guest construction +
     /// document clone + start_show) for the show.start line.
+    /// `presented_alpha` carries the pending wait's first-frame
+    /// fade-in opacity into the stage reveal (prepare.rs), so
+    /// the blur-to-clear crossfade has no opacity step at the
+    /// landing; `None` when no picture was presented.
     fn adopt_prepared_show(
         &mut self,
         title: &str,
         prepared: PreparedShow,
         mode: DcMode,
         from: usize,
+        presented_alpha: Option<f32>,
     ) -> Result<u128, String> {
         let adopt_started = std::time::Instant::now();
         let PreparedShow { doc, build_damage, notice, started, preview, timings: _ } = prepared;
@@ -292,7 +298,7 @@ impl App {
                 return Err(e);
             }
         };
-        show.set_start_preview(from, preview);
+        show.set_start_preview(from, preview, presented_alpha);
         if let Some(ctx) = &self.egui_ctx {
             show.request_fullscreen(ctx);
         }
