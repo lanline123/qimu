@@ -281,7 +281,7 @@ pub(crate) fn check_show<'a>(
     )
 }
 
-fn check_parts<'a, 'b>(
+fn check_parts<'a: 'b, 'b>(
     parts: impl Iterator<Item = (Option<&'a str>, &'b dyn Fn() -> Result<&'a [u8], String>)>,
     personalize: Option<&std::collections::BTreeMap<String, String>>,
     cancelled: &dyn Fn() -> bool,
