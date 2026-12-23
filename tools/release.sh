@@ -9,7 +9,7 @@ sha=$(git rev-parse HEAD)
 export QIMU_BUILD_ID=${QIMU_BUILD_ID:-${sha:0:12}}
 case "$QIMU_BUILD_ID" in *[!a-zA-Z0-9._-]*) echo "Invalid build ID" >&2; exit 2;; esac
 if [[ ${QIMU_RELEASE_GATE:-required} != dev ]]; then
-    for flow in check-rust test-rust module-model; do
+    for flow in check-rust; do # 用户口径 2026-12-23：现阶段只跑 check-rust，test-rust 已删、module-model 先不跑
         # Any successful run for this exact commit passes: a later
         # cancelled or still-running re-dispatch must not mask an
         # earlier green. The three failure shapes stay distinguishable.
