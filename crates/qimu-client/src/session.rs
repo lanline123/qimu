@@ -1163,6 +1163,10 @@ impl App {
         self.thumbs.clear();
         self.stage_slides.clear();
         self.show_preload = None;
+        // A new identity starts with preload re-armed; the
+        // session_gen bump above voids in-flight texture
+        // results from the identity being left.
+        self.preload_suppressed = None;
         self.show_models.release_cached_models();
         // Review face: processed records and any open detail
         // frame (its deck is an org submission's source index).

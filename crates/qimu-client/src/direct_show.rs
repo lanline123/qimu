@@ -580,24 +580,37 @@ impl ShowModelStore {
         Ok(slots.into_iter().map(Option::unwrap).collect())
     }
 
-    /// Merge another store's cached models into this one
-    /// (a finished preload worker's clone, harvested when
-    /// its deck no longer matches the click): entries are
-    /// content-addressed, so keeping both sides' work is
-    /// always valid and never overwrites a fresher build.
-    pub fn absorb(&mut self, other: ShowModelStore) {
+    /// Merge another store's cached models into this one.
+    /// L1 entries are content-addressed, so keeping both
+    /// sides' work is always valid. L2 is not symmetric:
+    /// with L2_DECK_KEEP = 1, pushing a harvested clone's
+    /// deck evicts whatever this store held, so the two
+    /// callers must not share one rule. `fresh` is a
+    /// pending show landing successfully — the other
+    /// store's last L2 entry is the deck just built (or
+    /// L2-hit) for the show now starting, the most recent
+    /// use there is, and it takes the slot. A harvest
+    /// (`fresh = false`: a standing preload dropped
+    /// because its target/stamp moved, or a landing that
+    /// failed) carries a clone taken at spawn time; its
+    /// L2 may be strictly older than this store's, so it
+    /// only fills an empty slot and never evicts a newer
+    /// deck the main store built meanwhile.
+    pub fn absorb(&mut self, other: ShowModelStore, fresh: bool) {
         for (fp, frag) in other.l1 {
             if !self.l1.contains_key(&fp) {
                 self.l1_put(fp, frag);
             }
         }
-        for entry in other.l2 {
-            if !self.l2.iter().any(|(key, _, _)| *key == entry.0) {
+        if fresh {
+            if let Some(entry) = other.l2.into_iter().last() {
+                self.l2.clear();
                 self.l2.push(entry);
             }
-        }
-        while self.l2.len() > L2_DECK_KEEP {
-            self.l2.remove(0);
+        } else if self.l2.is_empty() {
+            if let Some(entry) = other.l2.into_iter().last() {
+                self.l2.push(entry);
+            }
         }
     }
 
@@ -613,11 +626,25 @@ impl ShowModelStore {
     fn l1_put(&mut self, fp: String, frag: Arc<PageFragment>) -> Arc<PageFragment> {
         if let Some(old) = self.l1.insert(fp.clone(), frag.clone()) {
             self.l1_bytes = self.l1_bytes.saturating_sub(old.media_bytes);
+            // A re-put is a use: move the key to the back so
+            // the eviction below cannot take the entry this
+            // very call just refreshed.
+            if let Some(pos) = self.l1_order.iter().position(|f| f == &fp) {
+                self.l1_order.remove(pos);
+            }
+            self.l1_order.push_back(fp);
         } else {
             self.l1_order.push_back(fp);
         }
         self.l1_bytes += frag.media_bytes;
-        while self.l1_bytes > L1_MEDIA_BUDGET || self.l1_order.len() > L1_PAGE_LIMIT {
+        // The len > 1 guard keeps a single oversized page
+        // resident (soft overflow, the texture caches'
+        // rule): without it a page whose media alone
+        // exceeds the budget evicted itself on insert and
+        // every show of it re-imported from cold.
+        while (self.l1_bytes > L1_MEDIA_BUDGET || self.l1_order.len() > L1_PAGE_LIMIT)
+            && self.l1_order.len() > 1
+        {
             let Some(old_fp) = self.l1_order.pop_front() else {
                 break;
             };

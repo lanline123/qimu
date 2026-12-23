@@ -21,6 +21,34 @@ pub(super) type StageSlides = TextureCache<{ 64 << 20 }, 12>;
 const THUMB_ENTRIES: usize = 2048;
 pub(super) type ThumbCache = TextureCache<{ 96 << 20 }, THUMB_ENTRIES>;
 
+/// One landed render: (session generation at spawn, cache
+/// key, decoded premultiplied RGBA or failure). The
+/// generation rides the payload so a result still in
+/// flight across a session clear is drained and dropped
+/// instead of resurrecting the previous identity's
+/// textures into the cleared cache.
+pub(super) type TexResult = (u64, String, Option<(u32, u32, Vec<u8>)>);
+
+/// Deliver one render result on its bounded channel.
+/// The repaint request goes BEFORE the send: the channel
+/// is bounded (backpressure for decoded pixels), so a
+/// send can block the worker until the UI drains, and
+/// the UI only drains on a frame — requesting the frame
+/// after the send deadlocks the wakeup exactly when the
+/// queue is full and the app is otherwise idle.
+fn send_tex(
+    tx: &std::sync::mpsc::SyncSender<TexResult>,
+    ctx: &Option<egui::Context>,
+    gen: u64,
+    key: String,
+    decoded: Option<(u32, u32, Vec<u8>)>,
+) {
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
+    let _ = tx.send((gen, key, decoded));
+}
+
 /// Bounded LRU over the in-memory thumbnail textures
 /// (`App.thumbs`, render-fix 2026-12-03). The map used to
 /// grow without bound for the whole session — every card
@@ -40,7 +68,12 @@ pub(super) type ThumbCache = TextureCache<{ 96 << 20 }, THUMB_ENTRIES>;
 /// `clear` keep the HashMap signatures the call sites
 /// already use.
 pub(super) struct TextureCache<const BYTES: usize, const ENTRIES: usize> {
-    map: std::collections::HashMap<String, (ThumbState, u64)>,
+    /// (state, recency tick, frame last seen on screen).
+    /// The seen frame is set by touch() only — a Ready hit
+    /// while drawing — never by insert, so a just-landed
+    /// prefetch is evictable while the set actually on
+    /// screen is protected from trim/insert eviction.
+    map: std::collections::HashMap<String, (ThumbState, u64, Option<u64>)>,
     /// Recency clock (perf P3,
     /// 2026-12-19): touch() runs on every Ready hit of
     /// every visible card every frame, and the queue form
@@ -53,6 +86,19 @@ pub(super) struct TextureCache<const BYTES: usize, const ENTRIES: usize> {
     clock: u64,
     /// Sum of decoded bytes over the Ready entries.
     bytes: usize,
+    /// Frame counter, advanced once per logic frame by
+    /// trim_inactive_views; seen-frame protection is
+    /// measured against it.
+    frame: u64,
+    /// Byte ceiling left by a trim (settled Home /
+    /// minimized): inserts enforce it until it is lifted
+    /// (leaving Home, input activity, session clear), so
+    /// results landing after the trim cannot refill the
+    /// cache past the trimmed budget. The bool is whether
+    /// the seen-on-screen set stays protected under this
+    /// ceiling — false for a minimized trim, where
+    /// nothing is on screen.
+    ceiling: Option<(usize, bool)>,
 }
 
 fn thumb_state_bytes(state: &ThumbState) -> usize {
@@ -71,53 +117,109 @@ impl<const BYTES: usize, const ENTRIES: usize> TextureCache<BYTES, ENTRIES> {
             map: std::collections::HashMap::new(),
             clock: 0,
             bytes: 0,
+            frame: 0,
+            ceiling: None,
         }
     }
 
     pub(super) fn get(&self, key: &str) -> Option<&ThumbState> {
-        self.map.get(key).map(|(state, _)| state)
+        self.map.get(key).map(|(state, _, _)| state)
     }
 
-    /// Mark `key` as most recently used (Ready hits in
-    /// thumb() / sub_thumb(): the card being looked at must
-    /// age out last).
+    /// Mark `key` as most recently used and seen on screen
+    /// this frame (Ready hits in thumb() / sub_thumb():
+    /// the card being looked at must age out last, and a
+    /// trim must not evict the visible set out from under
+    /// the current screen).
     pub(super) fn touch(&mut self, key: &str) {
         self.clock += 1;
-        if let Some((_, tick)) = self.map.get_mut(key) {
+        if let Some((_, tick, seen)) = self.map.get_mut(key) {
             *tick = self.clock;
+            *seen = Some(self.frame);
         }
+    }
+
+    /// Advance the frame counter (once per logic frame,
+    /// from trim_inactive_views, which runs before the
+    /// frame draws: entries touched while drawing the
+    /// previous frame carry seen = frame - 1 here).
+    pub(super) fn advance_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
     }
 
     pub(super) fn insert(&mut self, key: String, state: ThumbState) {
         let new_bytes = thumb_state_bytes(&state);
         self.clock += 1;
         let tick = self.clock;
-        if let Some((old, _)) = self.map.insert(key.clone(), (state, tick)) {
+        // A replacement keeps the old entry's seen frame:
+        // a Loading row for a card on screen landing as
+        // Ready is still that card.
+        let seen = self.map.get(&key).and_then(|(_, _, seen)| *seen);
+        if let Some((old, _, _)) = self.map.insert(key.clone(), (state, tick, seen)) {
             self.bytes -= thumb_state_bytes(&old);
         }
         self.bytes += new_bytes;
-        self.trim(BYTES, Some(&key));
+        let (budget, protect_seen) = match self.ceiling {
+            Some((ceiling, protect_seen)) => (BYTES.min(ceiling), protect_seen),
+            None => (BYTES, true),
+        };
+        self.evict(budget, Some(&key), protect_seen);
     }
 
-    fn trim(&mut self, budget: usize, protect: Option<&str>) {
+    /// Trim to `budget` and leave it as the insert ceiling
+    /// until lift_ceiling, so in-flight results landing
+    /// afterwards cannot refill past it. `protect_seen`
+    /// keeps the on-screen set (settled Home); a minimized
+    /// trim passes false — nothing is on screen.
+    pub(super) fn trim(&mut self, budget: usize, protect_seen: bool) {
+        self.ceiling = Some((budget, protect_seen));
+        self.evict(budget, None, protect_seen);
+    }
+
+    pub(super) fn lift_ceiling(&mut self) {
+        self.ceiling = None;
+    }
+
+    /// Whether a landing of `bytes` may enter under the
+    /// current ceiling. A single result larger than the
+    /// whole ceiling (any stage render under a 0 ceiling)
+    /// is refused at the drain: inserting it would keep
+    /// it anyway under the just-inserted protection and
+    /// silently undo the trim.
+    pub(super) fn accepts_landing(&self, bytes: usize) -> bool {
+        self.ceiling.is_none_or(|(ceiling, _)| bytes <= ceiling)
+    }
+
+    pub(super) fn remove(&mut self, key: &str) {
+        if let Some((old, _, _)) = self.map.remove(key) {
+            self.bytes -= thumb_state_bytes(&old);
+        }
+    }
+
+    fn evict(&mut self, budget: usize, protect: Option<&str>, protect_seen: bool) {
         // Evict LRU-first until both budgets hold. The
-        // just-inserted key and every Loading (in-flight)
-        // entry are exempt; if everything resident is
-        // exempt, the cache overflows softly rather than
-        // dropping a render someone is waiting for.
+        // just-inserted key, every Loading (in-flight)
+        // entry and — when protect_seen — everything seen
+        // on screen this or last frame are exempt; if
+        // everything resident is exempt, the cache
+        // overflows softly rather than dropping a render
+        // someone is waiting for or a texture on screen.
         while self.bytes > budget || self.map.len() > ENTRIES {
+            let frame = self.frame;
             let victim = self
                 .map
                 .iter()
-                .filter(|(k, (state, _))| {
+                .filter(|(k, (state, _, seen))| {
                     Some(k.as_str()) != protect
                         && !matches!(state, ThumbState::Loading)
+                        && !(protect_seen
+                            && seen.is_some_and(|seen| seen.wrapping_add(1) >= frame))
                 })
-                .min_by_key(|(_, (_, tick))| *tick)
+                .min_by_key(|(_, (_, tick, _))| *tick)
                 .map(|(k, _)| k.clone());
             match victim {
                 Some(v) => {
-                    if let Some((old, _)) = self.map.remove(&v) {
+                    if let Some((old, _, _)) = self.map.remove(&v) {
                         self.bytes -= thumb_state_bytes(&old);
                     }
                     if ENTRIES == THUMB_ENTRIES {
@@ -133,11 +235,11 @@ impl<const BYTES: usize, const ENTRIES: usize> TextureCache<BYTES, ENTRIES> {
         &mut self,
         mut f: impl FnMut(&String, &mut ThumbState) -> bool,
     ) {
-        self.map.retain(|k, (state, _)| f(k, state));
+        self.map.retain(|k, (state, _, _)| f(k, state));
         self.bytes = self
             .map
             .values()
-            .map(|(state, _)| thumb_state_bytes(state))
+            .map(|(state, _, _)| thumb_state_bytes(state))
             .sum();
     }
 
@@ -147,6 +249,7 @@ impl<const BYTES: usize, const ENTRIES: usize> TextureCache<BYTES, ENTRIES> {
     pub(super) fn clear(&mut self) {
         self.map.clear();
         self.bytes = 0;
+        self.ceiling = None;
     }
 }
 
@@ -237,10 +340,12 @@ fn render_pool() -> &'static std::sync::mpsc::Sender<RenderJob> {
             let rx = rx.clone();
             std::thread::spawn(move || loop {
                 let job = {
-                    let guard = match rx.lock() {
-                        Ok(g) => g,
-                        Err(_) => break,
-                    };
+                    // Poison recovery, not worker death: a
+                    // panicked job must never permanently
+                    // shrink the pool (spawn_render already
+                    // catch_unwinds jobs; this covers the
+                    // lock itself).
+                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
                     guard.recv()
                 };
                 match job {
@@ -272,38 +377,53 @@ fn render_tokens(
 fn render_token_register(key: &str) -> u64 {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let token = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Ok(mut m) = render_tokens().lock() {
-        m.insert(key.to_string(), token);
-    }
+    // Poison recovery throughout: a poisoned token map
+    // read as "not live" would drop every queued job
+    // without a result and pin its entry at Loading.
+    let mut m = render_tokens().lock().unwrap_or_else(|e| e.into_inner());
+    m.insert(key.to_string(), token);
     token
 }
 
 fn render_token_live(key: &str, token: u64) -> bool {
-    render_tokens()
-        .lock()
-        .map(|m| m.get(key) == Some(&token))
-        .unwrap_or(false)
+    let m = render_tokens().lock().unwrap_or_else(|e| e.into_inner());
+    m.get(key) == Some(&token)
 }
 
 fn render_token_clear(key: &str, token: u64) {
-    if let Ok(mut m) = render_tokens().lock() {
-        if m.get(key) == Some(&token) {
-            m.remove(key);
-        }
+    let mut m = render_tokens().lock().unwrap_or_else(|e| e.into_inner());
+    if m.get(key) == Some(&token) {
+        m.remove(key);
     }
 }
 
 /// Enqueue one render job on the shared pool, superseding
-/// any still-queued job for the same key.
-fn spawn_render<F: FnOnce() + Send + 'static>(key: &str, job: F) {
+/// any still-queued job for the same key. The job runs
+/// under catch_unwind: a panic anywhere in it (the
+/// decode/send tail outside each site's own catch, the
+/// sub_thumb site that had none) must neither kill the
+/// pool worker nor pin the entry at Loading — `on_panic`
+/// delivers the ordinary failure shape (key, None) the
+/// bounded retry already handles, and the token is
+/// cleared either way. Boundary: if on_panic itself
+/// panics (its send only fails silently on a closed
+/// channel; the repaint request is the only other call)
+/// the entry stays Loading until evicted/re-requested,
+/// but the worker still survives.
+fn spawn_render<F: FnOnce() + Send + 'static, G: FnOnce() + Send + 'static>(
+    key: &str,
+    job: F,
+    on_panic: G,
+) {
     THUMB_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let token = render_token_register(key);
     let key = key.to_string();
     let _ = render_pool().send(Box::new(move || {
-        if !render_token_live(&key, token) {
-            return;
+        if render_token_live(&key, token) {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_panic));
+            }
         }
-        job();
         render_token_clear(&key, token);
     }));
 }
@@ -479,6 +599,12 @@ impl App {
                 let local = self.local.clone();
                 let version_id = version_id.to_string();
                 let job_key = key.clone();
+                let gen = self.session_gen;
+                let ctx = self.egui_ctx.clone();
+                let on_panic = {
+                    let (tx, ctx, key) = (tx.clone(), ctx.clone(), key.clone());
+                    move || send_tex(&tx, &ctx, gen, key, None)
+                };
                 spawn_render(&job_key, move || {
                     // Audit2 E-M2: the whole fetch runs under
                     // catch_unwind — a panic in here (a poisoned
@@ -523,8 +649,8 @@ impl App {
                     // failure shape the receiver's bounded
                     // retry already handles.
                     let decoded = work.unwrap_or(None).and_then(decode_png_rgba);
-                    let _ = tx.send((key, decoded));
-                });
+                    send_tex(&tx, &ctx, gen, key, decoded);
+                }, on_panic);
                 None
             }
         }
@@ -570,6 +696,12 @@ impl App {
                 let local = self.local.clone();
                 let hash = hash.to_string();
                 let job_key = key.clone();
+                let gen = self.session_gen;
+                let ctx = self.egui_ctx.clone();
+                let on_panic = {
+                    let (tx, ctx, key) = (tx.clone(), ctx.clone(), key.clone());
+                    move || send_tex(&tx, &ctx, gen, key, None)
+                };
                 spawn_render(&job_key, move || {
                     let work = std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(
@@ -602,8 +734,8 @@ impl App {
                         ),
                     );
                     let decoded = work.unwrap_or(None);
-                    let _ = tx.send((key, decoded));
-                });
+                    send_tex(&tx, &ctx, gen, key, decoded);
+                }, on_panic);
                 None
             }
         }
@@ -669,6 +801,12 @@ impl App {
                     crate::canon_present::presentation_thumb_path(item_id, page, lang)
                 );
                 let job_key = key.clone();
+                let gen = self.session_gen;
+                let ctx = self.egui_ctx.clone();
+                let on_panic = {
+                    let (tx, ctx, key) = (tx.clone(), ctx.clone(), key.clone());
+                    move || send_tex(&tx, &ctx, gen, key, None)
+                };
                 spawn_render(&job_key, move || {
                     // Any failure — transport, business error,
                     // undecodable payload — reports an empty
@@ -694,8 +832,8 @@ impl App {
                         }),
                     );
                     let decoded = work.unwrap_or(None).and_then(decode_png_rgba);
-                    let _ = tx.send((key, decoded));
-                });
+                    send_tex(&tx, &ctx, gen, key, decoded);
+                }, on_panic);
                 None
             }
         }
@@ -848,6 +986,11 @@ impl App {
                 let lang = lang.map(str::to_string);
                 let ctx = self.egui_ctx.clone();
                 let job_key = key.clone();
+                let gen = self.session_gen;
+                let on_panic = {
+                    let (tx, ctx, key) = (tx.clone(), ctx.clone(), key.clone());
+                    move || send_tex(&tx, &ctx, gen, key, None)
+                };
                 spawn_render(&job_key, move || {
                     let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || -> Option<(u32, u32, Vec<u8>)> {
@@ -865,11 +1008,8 @@ impl App {
                             None
                         },
                     ));
-                    let _ = tx.send((key, work.unwrap_or(None)));
-                    if let Some(ctx) = ctx {
-                        ctx.request_repaint();
-                    }
-                });
+                    send_tex(&tx, &ctx, gen, key, work.unwrap_or(None));
+                }, on_panic);
                 ThumbState::Loading
             }
         }
@@ -1057,6 +1197,12 @@ impl App {
                     .join("subprev")
                     .join(hash.chars().take(16).collect::<String>());
                 let job_key = key.clone();
+                let gen = self.session_gen;
+                let ctx = self.egui_ctx.clone();
+                let on_panic = {
+                    let (tx, ctx, key) = (tx.clone(), ctx.clone(), key.clone());
+                    move || send_tex(&tx, &ctx, gen, key, None)
+                };
                 spawn_render(&job_key, move || {
                     let mut req = ureq::get(&url);
                     if let Some(t) = &token {
@@ -1077,8 +1223,8 @@ impl App {
                         // as `thumb` — the channel carries
                         // decoded RGBA, never PNG bytes.
                         .and_then(decode_png_rgba);
-                    let _ = tx.send((key, out));
-                });
+                    send_tex(&tx, &ctx, gen, key, out);
+                }, on_panic);
                 None
             }
         }
@@ -1475,33 +1621,72 @@ impl App {
     /// show's models or disrupt an editor, pending job or in-flight image.
     pub(super) fn trim_inactive_views(&mut self, ctx: &egui::Context) {
         use std::time::{Duration, Instant};
+        self.thumbs.advance_frame();
+        self.stage_slides.advance_frame();
         let playing = self.view_slots.show.is_some() || self.pending_show.is_some();
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        // A quick replay should still hit the whole-deck cache. After a
-        // longer pause the index detail needs only the thumbnail textures.
-        if playing || !self.show_models.has_cached_models() {
+        // Show models + standing preload share ONE release
+        // rule: 30 s idle, or immediately when minimized.
+        // A quick replay still hits the whole-deck cache;
+        // after the pause the preload clone goes too (with
+        // its suppression latch — release_show_models), or
+        // it would pin the very models being freed and
+        // rebuild them next frame. The timer also runs
+        // when only the preload clone holds models and the
+        // main store is empty.
+        if playing || (!self.show_models.has_cached_models() && !self.preload_standing()) {
             self.show_idle_since = None;
         } else {
             let since = self.show_idle_since.get_or_insert_with(Instant::now);
             let remaining = Duration::from_secs(30).saturating_sub(since.elapsed());
             if minimized || remaining.is_zero() {
-                self.show_models.release_cached_models();
+                self.release_show_models();
                 self.show_idle_since = None;
             } else {
                 ctx.request_repaint_after(remaining);
             }
         }
-        if playing || !self.overlays.is_empty() || (!minimized && self.page != Page::Home) {
+        // Texture trim is Home/minimized only, and textures
+        // only: it no longer releases models/preload early
+        // at 8 s — that fought the 30 s replay rule above.
+        if playing || (!minimized && (!self.overlays.is_empty() || self.page != Page::Home)) {
             self.cache_trim_at = None;
             self.cache_trim_done = false;
+            self.thumbs.lift_ceiling();
+            self.stage_slides.lift_ceiling();
             return;
         }
-        // Trim once per visit so larger layouts won't keep evicting
-        // their own visible thumbnails on each frame.
+        if !self.overlays.is_empty() {
+            // Minimized under an overlay: leave textures and
+            // any standing ceiling as they are (the overlay
+            // may be an editor); models already released
+            // above, preload dropped with them, so no
+            // harvest can absorb them back this frame.
+            return;
+        }
+        // Input activity means the Home screen is in use:
+        // lift a standing ceiling and restart the idle
+        // clock, so trimming only lands on a settled,
+        // untouched Home — and even then the seen-on-screen
+        // set is protected, so a visible wall larger than
+        // the trim budget is never evicted under itself.
+        let active = !minimized && ctx.input(|i| !i.events.is_empty());
         if self.cache_trim_done {
+            if active {
+                self.cache_trim_done = false;
+                self.cache_trim_at = Some(Instant::now());
+                self.thumbs.lift_ceiling();
+                self.stage_slides.lift_ceiling();
+                ctx.request_repaint_after(Duration::from_secs(8));
+            }
             return;
         }
         if !minimized {
+            if active {
+                self.cache_trim_at = Some(Instant::now());
+                ctx.request_repaint_after(Duration::from_secs(8));
+                return;
+            }
             let since = self.cache_trim_at.get_or_insert_with(Instant::now);
             let remaining = Duration::from_secs(8).saturating_sub(since.elapsed());
             if !remaining.is_zero() {
@@ -1510,10 +1695,8 @@ impl App {
             }
         }
         self.cache_trim_done = true;
-        self.thumbs.trim(24 << 20, None);
-        self.stage_slides.trim(0, None);
-        self.show_preload = None;
-        self.show_models.release_cached_models();
+        self.thumbs.trim(24 << 20, !minimized);
+        self.stage_slides.trim(0, !minimized);
     }
 }
 
@@ -1541,10 +1724,18 @@ mod texture_budget_tests {
         cache.insert("c".into(), texture(&ctx, 2));
         assert!(cache.get("a").is_some() && cache.get("b").is_none());
         assert_eq!(cache.bytes, 32);
+        // "a" was seen on screen this frame: protected
+        // until two frames pass without a touch.
+        cache.advance_frame();
+        cache.advance_frame();
         cache.insert("huge".into(), texture(&ctx, 4));
         assert_eq!(cache.bytes, 64);
-        cache.trim(0, None);
+        cache.trim(0, true);
         assert_eq!(cache.bytes, 0);
         assert!(matches!(cache.get("pending"), Some(ThumbState::Loading)));
+        // The trim ceiling refuses refill landings until lifted.
+        assert!(!cache.accepts_landing(16));
+        cache.lift_ceiling();
+        assert!(cache.accepts_landing(16));
     }
 }

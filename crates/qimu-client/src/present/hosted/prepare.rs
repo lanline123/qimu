@@ -416,6 +416,37 @@ impl ShowPreload {
     }
 }
 
+/// Suppression latch left by an idle/minimized model
+/// release (memory line 2026-12-23): the release drops the
+/// standing preload, but the selection that fed it usually
+/// still stands, so the very next bar frame would rebuild
+/// the preload — and its cloned model store — and the
+/// release would free nothing. The latch records the
+/// released target and the library stamp at release time;
+/// preload stays off for that exact target until the
+/// selection changes or the stamp moves. Clicking play is
+/// not gated by it: the cold spawn rebuilds on demand.
+/// `stamp: None` means the stamp was unreadable at release
+/// (store lock contended); then only a selection change
+/// re-arms preload, never a guessed stamp comparison.
+pub(crate) struct PreloadSuppressed {
+    local: std::sync::Weak<local_store::LocalStore>,
+    versions: Vec<(String, String)>,
+    from: usize,
+    stamp: Option<(u64, i64)>,
+}
+
+impl PreloadSuppressed {
+    fn matches(
+        &self,
+        local: &Arc<local_store::LocalStore>,
+        versions: &[(String, String)],
+        from: usize,
+    ) -> bool {
+        self.local.as_ptr() == Arc::as_ptr(local) && self.from == from && self.versions == versions
+    }
+}
+
 pub(crate) struct PendingShow {
     speculative: bool,
     /// The click adopted a standing preload (vs a cold spawn
@@ -462,11 +493,52 @@ impl Drop for PendingShow {
 }
 
 impl App {
+    /// Whether a standing preload job (building or built)
+    /// is pinning a cloned model store right now — the
+    /// idle release's timer must run for it even when the
+    /// main store itself is empty.
+    pub(crate) fn preload_standing(&self) -> bool {
+        self.show_preload.as_ref().is_some_and(|s| s.job.is_some())
+    }
+
+    /// Idle/minimized release of the resident show models:
+    /// drop the standing preload WITHOUT harvesting it
+    /// (harvest would absorb its clone straight back into
+    /// the store being emptied — same frame, when the bar
+    /// next runs under an overlay or a minimized window),
+    /// leave the suppression latch for its target, then
+    /// empty the main store. A still-running worker is
+    /// cancelled by the drop.
+    pub(crate) fn release_show_models(&mut self) {
+        if let Some(slot) = self.show_preload.take() {
+            let stamp = slot
+                .local
+                .upgrade()
+                .and_then(|local| local.change_stamp());
+            self.preload_suppressed = Some(PreloadSuppressed {
+                local: slot.local,
+                versions: slot.versions,
+                from: slot.from,
+                stamp,
+            });
+        }
+        self.show_models.release_cached_models();
+    }
+
     pub(crate) fn preload_module_show(
         &mut self,
         ctx: &egui::Context,
         target: Option<(String, Vec<(String, String)>, usize)>,
     ) {
+        // No selection at all is a selection change: it
+        // re-arms preload past the suppression latch. A
+        // present-but-filtered target (minimized, a show
+        // pending, direct road off) is not — the latch
+        // must survive minimization, or restoring the
+        // window rebuilds what minimizing just freed.
+        if target.is_none() {
+            self.preload_suppressed = None;
+        }
         let Some((title, versions, from)) = target.filter(|(_, v, _)| {
             crate::direct_show::direct_show_enabled()
                 && self.pending_show.is_none()
@@ -477,10 +549,44 @@ impl App {
             self.harvest_preload();
             return;
         };
-        let Some(local) = self.local.as_ref() else {
+        let Some(local) = self.local.clone() else {
             self.harvest_preload();
             return;
         };
+        let local = &local;
+        // Decide under the latch borrow, act after it ends.
+        enum Latch {
+            Stay,
+            StayRecheck,
+            Rearm,
+        }
+        let latch = self.preload_suppressed.as_ref().map(|latch| {
+            if !latch.matches(local, &versions, from) {
+                Latch::Rearm
+            } else {
+                match latch.stamp {
+                    // Stamp unreadable at release: only a
+                    // selection change re-arms (handled
+                    // above and by the mismatch arm).
+                    None => Latch::Stay,
+                    Some(stamp) if local.change_stamp() == Some(stamp) => Latch::Stay,
+                    Some(_) if local.change_stamp().is_none() => Latch::StayRecheck,
+                    Some(_) => Latch::Rearm,
+                }
+            }
+        });
+        match latch {
+            Some(Latch::Stay) => return,
+            Some(Latch::StayRecheck) => {
+                // Cannot tell yet whether the stamp moved;
+                // stay suppressed and re-check shortly
+                // instead of rebuilding on a guess.
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Some(Latch::Rearm) => self.preload_suppressed = None,
+            None => {}
+        }
         let now = Instant::now();
         if let Some(slot) = self
             .show_preload
@@ -613,7 +719,10 @@ impl App {
         if let Some(mut slot) = slot {
             if let Some(job) = slot.job.take() {
                 if let Ok((models, _)) = job.rx.try_recv() {
-                    self.show_models.absorb(models);
+                    // Harvest, not a landing: the clone may
+                    // predate the main store's deck, so its
+                    // L2 must not evict a newer one.
+                    self.show_models.absorb(models, false);
                 }
             }
         }
@@ -662,7 +771,12 @@ impl App {
                     // start it replaced (2026-12-23).
                     match pending.rx.try_recv() {
                         Ok((models, result)) => {
-                            self.show_models.absorb(models);
+                            // Fresh only on a successful
+                            // landing; a failed build's clone
+                            // is a harvest and must not evict
+                            // the main store's newer deck.
+                            let fresh = result.is_ok();
+                            self.show_models.absorb(models, fresh);
                             crate::perf_log("show.preload matched ready");
                             self.finish_pending(pending, result, ui);
                         }
@@ -723,7 +837,8 @@ impl App {
         }
         let result = match pending.rx.try_recv() {
             Ok((models, result)) => {
-                self.show_models.absorb(models);
+                let fresh = result.is_ok();
+                self.show_models.absorb(models, fresh);
                 result
             }
             Err(mpsc::TryRecvError::Empty) => {

@@ -1017,10 +1017,10 @@ struct App {
     stage_hash_memo: std::collections::HashMap<String, Option<String>>,
     stage_hash_memo_stamp: Option<(u64, i64)>,
     icon_tex: std::collections::HashMap<&'static str, egui::TextureHandle>,
-    thumb_tx: std::sync::mpsc::SyncSender<(String, Option<(u32, u32, Vec<u8>)>)>,
-    thumb_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
-    stage_tx: std::sync::mpsc::SyncSender<(String, Option<(u32, u32, Vec<u8>)>)>,
-    stage_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
+    thumb_tx: std::sync::mpsc::SyncSender<TexResult>,
+    thumb_rx: std::sync::mpsc::Receiver<TexResult>,
+    stage_tx: std::sync::mpsc::SyncSender<TexResult>,
+    stage_rx: std::sync::mpsc::Receiver<TexResult>,
     pdf_view: Option<PdfView>,
     pdf_tx: std::sync::mpsc::Sender<(
         String,
@@ -1269,6 +1269,11 @@ struct App {
     show_models: direct_show::ShowModelStore,
     pending_show: Option<present::PendingShow>,
     show_preload: Option<present::ShowPreload>,
+    /// Latch left by an idle/minimized model release so
+    /// the still-standing selection does not rebuild the
+    /// preload (and its cloned store) the next frame;
+    /// see present::PreloadSuppressed.
+    preload_suppressed: Option<present::PreloadSuppressed>,
     /// The native window handle captured at startup (eframe's
     /// CreationContext), kept for the presenter dual-screen
     /// arrangement: enumerating the connected monitors to
@@ -1731,6 +1736,7 @@ impl App {
             show_models: direct_show::ShowModelStore::new(),
             pending_show: None,
             show_preload: None,
+            preload_suppressed: None,
             inbox_item_folders: load_inbox_item_folders(),
             all_wall_seats: load_all_wall_seats(),
             uni_seats: load_uni_wall_seats(),
@@ -2532,10 +2538,29 @@ impl eframe::App for App {
         // card textures), stage 4 and pdf 4 (full-page textures,
         // the upload itself is the expensive part there).
         let mut thumb_landed = 0usize;
-        for _ in 0..8 {
-            let Ok((key, rgba)) = self.thumb_rx.try_recv() else {
+        // Stale-generation results (in flight across a
+        // session clear) are drained and dropped without
+        // spending the landing budget; the iteration cap
+        // only bounds a pathological refill stream.
+        for _ in 0..32 {
+            let Ok((gen, key, rgba)) = self.thumb_rx.try_recv() else {
                 break;
             };
+            if gen != self.session_gen {
+                continue;
+            }
+            if let Some((w, h, _)) = &rgba {
+                let bytes = (*w as usize).saturating_mul(*h as usize).saturating_mul(4);
+                if !self.thumbs.accepts_landing(bytes) {
+                    // Landed after a trim whose ceiling it
+                    // alone exceeds: dropping it (and its
+                    // Loading row) keeps the trim from
+                    // refilling; the next draw after the
+                    // ceiling lifts re-requests it.
+                    self.thumbs.remove(&key);
+                    continue;
+                }
+            }
             thumb_landed += 1;
             // Perf P3 (2026-12-19): workers premultiply, so
             // this side copies pixels instead of converting
@@ -2559,6 +2584,9 @@ impl eframe::App for App {
             };
             self.thumbs.insert(key, state);
             ctx.request_repaint();
+            if thumb_landed >= 8 {
+                break;
+            }
         }
         if thumb_landed > 0 && perf_enabled() {
             use std::sync::atomic::Ordering::Relaxed;
@@ -2572,10 +2600,22 @@ impl eframe::App for App {
             ));
         }
         // Collect finished #406 high-resolution stage renders.
-        for _ in 0..4 {
-            let Ok((key, rgba)) = self.stage_rx.try_recv() else {
+        let mut stage_landed = 0usize;
+        for _ in 0..16 {
+            let Ok((gen, key, rgba)) = self.stage_rx.try_recv() else {
                 break;
             };
+            if gen != self.session_gen {
+                continue;
+            }
+            if let Some((w, h, _)) = &rgba {
+                let bytes = (*w as usize).saturating_mul(*h as usize).saturating_mul(4);
+                if !self.stage_slides.accepts_landing(bytes) {
+                    self.stage_slides.remove(&key);
+                    continue;
+                }
+            }
+            stage_landed += 1;
             let state = rgba
                 .map(|(w, h, pixels)| {
                     let ci = egui::ColorImage::from_rgba_premultiplied(
@@ -2590,6 +2630,9 @@ impl eframe::App for App {
             // the cap instead of wiping the whole map.
             self.stage_slides.insert(key, state);
             ctx.request_repaint();
+            if stage_landed >= 4 {
+                break;
+            }
         }
         // Collect finished PDF page renders for the attachment preview.
         for _ in 0..4 {
