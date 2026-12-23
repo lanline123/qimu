@@ -128,7 +128,11 @@ impl App {
                         self.home_actions_ui(ui, wall_w, false);
                     }
                     ui.add_space(20.0);
-                    ui.collapsing(tr("更新效果"), |ui| self.home_update_stats_ui(ui, ui.available_width()));
+                    // 更新效果恒全部展开（用户裁定
+                    // 2026-12-23）：不存在折叠选项，
+                    // 标题与最近使用同款小标题。
+                    ui.label(mini_title_text(tr("更新效果")));
+                    self.home_update_stats_ui(ui, ui.available_width());
                     ui.add_space(16.0);
                     ui.weak(craft_i18n::fmt(
                         tr("PPT 内容管理与索引系统 · 版本 {version}"),
