@@ -96,6 +96,29 @@ impl DamageNote {
 
 }
 
+/// The audience show window: a separate fullscreen
+/// viewport, opened for the show and closed by not
+/// drawing it. The main window never switches fullscreen
+/// and never restyles (user ruling 2026-12-23).
+pub(crate) fn audience_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("qimu_audience_show")
+}
+
+/// The audience window's builder, rebuilt identically every
+/// frame: born fullscreen on the target display (position
+/// lands at creation and never fights a later drag).
+pub(crate) fn audience_builder(pos: Option<egui::Pos2>) -> egui::ViewportBuilder {
+    let mut builder = egui::ViewportBuilder::default()
+        .with_title("启幕放映")
+        .with_fullscreen(true)
+        .with_decorations(false)
+        .with_active(true);
+    if let Some(pos) = pos {
+        builder = builder.with_position(pos);
+    }
+    builder
+}
+
 /// The guest shell itself: services (audio out unless
 /// `QIMU_NO_AUDIO`, the caller's display-count wiring) and
 /// a fresh `SlideApp` over a fresh session. Shared by the
@@ -109,13 +132,14 @@ fn slide_app_shell(
     let mut services = Services::default();
     services.ui_locale = deckcraft_ui_locale();
     services.displays = displays;
-    // The host owns the root window's fullscreen state (residual item 1,
-    // 2026-12-23): the pending wait / adopt path sends the enter command
-    // timed to the first presented picture, and the show's end sends the
-    // exit. The guest must not re-send enter at `begin_show` — while the
-    // native resize is still in flight that duplicate restarts it and
-    // flashes — nor exit in its finish path.
+    // The show runs in its own new fullscreen window; the
+    // main window is completely untouched (user ruling
+    // 2026-12-23, superseding same-window fullscreen). The
+    // guest sends no fullscreen commands (the window is
+    // born fullscreen, closing it ends the show) and
+    // installs no fonts/theme/zoom into the shared context.
     services.host_owns_fullscreen = true;
+    services.host_show_viewport = Some(audience_viewport_id());
     // Presenter dual-screen arrangement (user ruling 2026-12-01):
     // the caller computed the Presenter View window's target point
     // on the second display (present.rs `presenter_arrange_screens`);
@@ -166,12 +190,12 @@ pub struct HostedShow {
     /// field, the same one the presenter window's close
     /// button writes.
     presenter: bool,
-    /// The host sent `Fullscreen(true)` for this show (the pending
-    /// wait, the adopt path, or an inherited entry from a replaced
-    /// show), so the host owes the matching exit when the show ends.
-    /// False when the window was already fullscreen before the show:
-    /// that state is the user's and stays.
-    entered_fullscreen: bool,
+    /// Where the audience window opens: a point on the
+    /// target display (presenter mode: the primary screen,
+    /// the presenter window takes screen 2; play: the
+    /// display the main window is on). `None` lets the
+    /// platform place it.
+    audience_pos: Option<egui::Pos2>,
 }
 
 impl HostedShow {
@@ -253,7 +277,7 @@ impl HostedShow {
             stage: stage::AudienceStage::default(),
             damage,
             presenter: matches!(mode, crate::DcMode::Presenter),
-            entered_fullscreen: false,
+            audience_pos: None,
         })
     }
 
@@ -317,7 +341,7 @@ impl HostedShow {
             stage: stage::AudienceStage::default(),
             damage,
             presenter: matches!(mode, crate::DcMode::Presenter),
-            entered_fullscreen: false,
+            audience_pos: None,
         })
     }
 
@@ -342,45 +366,9 @@ impl HostedShow {
         }
     }
 
-    /// Start the native resize when the session is committed. Waiting
-    /// for the guest's first paint would render and upload a window-sized
-    /// slide just before replacing it with the full-screen texture.
-    /// The host is the only sender (see `slide_app_shell`): this records
-    /// the entry so [`HostedShow::exit_fullscreen`] can restore the
-    /// window, and a window already fullscreen records nothing.
-    pub fn request_fullscreen(&mut self, ctx: &egui::Context) {
-        if !self.entered_fullscreen
-            && self.app.session.active().is_some_and(|d| d.doc.show.show_type != "browsed")
-            && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-            self.entered_fullscreen = true;
-        }
-        ctx.request_repaint();
-    }
-
-    /// Take over a fullscreen entry the host already sent — the
-    /// pending wait's, before this guest existed, or a replaced show's.
-    /// No command is sent again; this show now owes the exit.
-    pub fn inherit_fullscreen(&mut self) {
-        self.entered_fullscreen = true;
-    }
-
-    /// Whether this show owes the window an exit (see
-    /// `entered_fullscreen`); read by the slot teardown so a replaced
-    /// show can hand the entry to its successor instead of exiting
-    /// and re-entering.
-    pub fn entered_fullscreen(&self) -> bool {
-        self.entered_fullscreen
-    }
-
-    /// Restore the window when the show ends, if the host entered
-    /// fullscreen for it. The guest sends no exit of its own.
-    pub fn exit_fullscreen(&mut self, ctx: &egui::Context) {
-        if self.entered_fullscreen {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            self.entered_fullscreen = false;
-        }
+    /// Where the audience window opens (see `audience_pos`).
+    pub fn set_audience_pos(&mut self, pos: Option<egui::Pos2>) {
+        self.audience_pos = pos;
     }
 
     /// Per-frame background half, forwarded exactly as DeckCraft's
@@ -393,21 +381,34 @@ impl HostedShow {
 
     /// Input hook, forwarded for parity with the vendor host.
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // Stretch-to-fill: pointer positions arrive in viewport
-        // coordinates; the guest hit-tests in its contain-fit frame.
-        self.stage.map_input(&self.app, raw);
+        // Stretch-to-fill pointer mapping is the audience
+        // window's alone; the presenter window's pointers
+        // reach the guest unmapped.
+        if ctx.viewport_id() == audience_viewport_id() {
+            self.stage.map_input(&self.app, raw);
+        }
         self.app.raw_input_hook(ctx, raw);
     }
 
-    /// Draw one hosted frame into the root `ui`. Returns `false`
-    /// once the show has ended; the caller then calls
-    /// [`HostedShow::exit_fullscreen`], drops this instance and calls
-    /// [`HostedShow::restore_host_ui`]. The host owns the root
-    /// window's fullscreen commands; the guest sends neither enter
-    /// nor exit.
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
-        self.stage.draw(&mut self.app, ui);
-        self.app.show.is_some()
+    /// Draw one hosted frame in the audience window: a new
+    /// fullscreen viewport, opened by drawing it and closed
+    /// by not drawing it. The main window is untouched.
+    /// Returns `false` once the show has ended (Esc in the
+    /// guest, or the window's own close request); the
+    /// caller then drops this instance and the window
+    /// closes on the next frame.
+    pub fn ui_in_window(&mut self, ctx: &egui::Context) -> bool {
+        let mut close_requested = false;
+        ctx.show_viewport_immediate(
+            audience_viewport_id(),
+            audience_builder(self.audience_pos),
+            |ui, _| {
+                close_requested =
+                    ui.input(|i| i.viewport().close_requested());
+                self.stage.draw(&mut self.app, ui);
+            },
+        );
+        self.app.show.is_some() && !close_requested
     }
 
     /// Re-apply qimu's own context setup after the guest replaced

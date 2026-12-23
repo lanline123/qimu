@@ -2361,6 +2361,12 @@ impl eframe::App for App {
     /// the default trait logic is a no-op, so non-hosted behavior
     /// is unchanged.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Root viewport only: the audience/presenter windows
+        // are immediate viewports drawn from the root pass,
+        // and guest clocks must tick once per frame.
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
         if let Some(h) = &mut self.view_slots.show {
             h.logic(ctx);
         }
@@ -2383,16 +2389,29 @@ impl eframe::App for App {
     /// T2 frame forwarding, part 2: the guest's input hook, exactly
     /// as DeckCraft's own desktop host forwards it.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // While a show loads, the host page stays up
-        // exactly as it was (user ruling 2026-12-23: no
-        // black screen, no loading UI) but input is frozen
-        // so the selection the click resolved cannot move
-        // under the worker and no second launch can queue.
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            // Audience / presenter window input goes to the
+            // guest alone; the main window never sees it.
+            if let Some(h) = &mut self.view_slots.show {
+                h.raw_input_hook(ctx, raw);
+            }
+            return;
+        }
+        // While a show loads or runs in its own window, the
+        // main window stays exactly as it was but its input
+        // is frozen, so the selection the click resolved
+        // cannot move and no second launch can queue.
         // Escape (the cancel), key/button releases (so no
         // pressed state sticks), pointer-gone and focus
         // still pass; everything else is dropped, file
         // drops included.
-        if self.pending_show.is_some() {
+        if self.pending_show.is_some()
+            || self.view_slots.show.is_some()
+            || self
+                .overlays
+                .iter()
+                .any(|o| matches!(o, Overlay::Present(_)))
+        {
             raw.events.retain(|e| {
                 matches!(
                     e,
@@ -2408,9 +2427,6 @@ impl eframe::App for App {
             });
             raw.hovered_files.clear();
             raw.dropped_files.clear();
-        }
-        if let Some(h) = &mut self.view_slots.show {
-            h.raw_input_hook(ctx, raw);
         }
         if let Some(Overlay::PageEdit(pe)) = self.overlays.last_mut() {
             pe.core.raw_input_hook(ctx, raw);
@@ -2443,55 +2459,25 @@ impl eframe::App for App {
             ("", "")
         };
         let _perf_frame = PerfFrame::new(pv, pz);
-        // Consume cancellation before any workspace
-        // hotkeys, navigation or new play clicks are
-        // handled. No black screen while loading (user
-        // ruling 2026-12-23): Waiting falls through and
-        // the host page renders as it was (input frozen in
-        // the raw-input hook); Presented drew the early
-        // first frame fullscreen and owns the frame;
-        // Landed falls through so the adopted show draws
-        // in this same frame — the fullscreen command and
-        // the first picture leave together, with no blank
-        // frame between — or the host page when the
-        // landing adopted no show.
-        if self.pending_show.is_some()
-            && matches!(self.poll_bar_show(ui), present::PendingPoll::Presented)
-        {
-            return;
+        // The show runs in its own new fullscreen window;
+        // the main window is completely untouched (user
+        // ruling 2026-12-23). Poll the pending wait first
+        // (its thumbnail presents in the audience window),
+        // then draw a live show in that window, then fall
+        // through and draw the main window's page exactly
+        // as it was, input frozen in the raw-input hook.
+        if self.pending_show.is_some() {
+            let _ = self.poll_bar_show(ui);
         }
-        // T2 hosted show: while the guest show is live it owns the
-        // whole window (SlideApp::ui short-circuits to the show, so
-        // no guest editor chrome is drawn either) and qimu's own
-        // UI is not drawn at all. On the first frame the show has
-        // ended, drop the guest and restore qimu's fonts/visuals;
-        // qimu's drill stack was never touched, so the user is back
-        // on the exact frame they left.
         if perf_enabled() && self.view_slots.show.is_some() {
-            // #106 black box belt-and-braces: a hosted show owns
-            // this frame, so the editor's fork-marker gate must not
-            // still be open from an editor frame that never drew.
-            // Probe round 2 correction: this used to fire on every
-            // frame and slammed the gate shut at the top of the
-            // very UI pass the markers exist to observe - every
-            // ui-pass fork/epaint marker (ui_setup, the per-face
-            // installs) was silently dropped, in every session.
-            // Only a frame a show actually owns may close the
-            // gate here; the editor's own pass closes it at frame
-            // end (page_edit_ui).
             hosted_show::bb_set(false);
         }
         if let Some(mut h) = self.view_slots.show.take() {
-            if h.ui(ui) {
+            if h.ui_in_window(ui.ctx()) {
                 self.view_slots.show = Some(h);
-            } else {
-                // The host owns fullscreen: restore the window
-                // it entered for this show (the guest sends no
-                // exit of its own).
-                h.exit_fullscreen(ui.ctx());
-                hosted_show::HostedShow::restore_host_ui(ui.ctx());
             }
-            return;
+            // Ended: dropping the guest closes the audience
+            // window next frame; the main window never moved.
         }
         let ctx = ui.ctx().clone();
         self.egui_ctx = Some(ctx.clone());
@@ -2529,7 +2515,10 @@ impl eframe::App for App {
         // within this very frame. Held for the one frame
         // the startup restore is still pending, so a driver
         // never acts on the unrestored app.
-        if !self.pending_startup_restore {
+        if !self.pending_startup_restore
+            && self.pending_show.is_none()
+            && self.view_slots.show.is_none()
+        {
             self.drain_control_requests();
         }
         self.frames += 1;
@@ -3240,7 +3229,6 @@ impl App {
                     // layering the hosted guest's Esc runs).
                     if !st.menu_open {
                         self.overlays.pop();
-                        self.end_present(ui);
                     }
                 }
                 Some(Overlay::DeckInfo(_)) => {
@@ -3375,7 +3363,23 @@ impl App {
                 // the showroom host renders by.
                 || (self.page == Page::Showroom && self.deck_light_matches(&light)))
             .then_some(Overlay::Light(light)),
-            Overlay::Present(p) => self.present_ui(ui, screen, p),
+            Overlay::Present(p) => {
+                // Built-in presenter fallback: same new
+                // fullscreen audience window as the hosted
+                // show; the main window stays untouched.
+                let mut result = None;
+                let pos = self.audience_window_pos(p.speaker);
+                let ctx = ui.ctx().clone();
+                ctx.show_viewport_immediate(
+                    hosted_show::audience_viewport_id(),
+                    hosted_show::audience_builder(pos),
+                    |ui, _| {
+                        let screen = ui.max_rect();
+                        result = self.present_ui(ui, screen, p);
+                    },
+                );
+                result
+            }
         }
     }
 

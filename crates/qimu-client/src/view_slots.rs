@@ -240,30 +240,17 @@ impl App {
     }
 
     /// Close the show slot, if occupied: drop the hosted
-    /// session and run the same teardown as a natural show
-    /// end (restore the host's fonts / visuals). Called by
-    /// the hosted start functions before
+    /// session; its audience window closes by not being
+    /// drawn. Called by the hosted start functions before
     /// a new session is adopted — opening a new show
     /// closes the old one (the slot definition). While a
-    /// show is live the guest owns the window, so a start
+    /// show is live its window owns the show, so a start
     /// normally finds the slot empty (App::ui reaps a
     /// finished show before any bar code runs); this is
     /// the discipline that makes the replacement true at
     /// the ownership point regardless of the caller.
-    /// Returns whether the closed show owed the window a
-    /// fullscreen exit: the successor inherits that entry
-    /// (`HostedShow::inherit_fullscreen`) instead of the
-    /// window exiting and re-entering between shows.
-    pub(super) fn close_show_slot(&mut self) -> bool {
-        match self.view_slots.show.take() {
-            Some(show) => {
-                if let Some(ctx) = &self.egui_ctx {
-                    hosted_show::HostedShow::restore_host_ui(ctx);
-                }
-                show.entered_fullscreen()
-            }
-            None => false,
-        }
+    pub(super) fn close_show_slot(&mut self) {
+        self.view_slots.show.take();
     }
 
     /// Open the notes view (101) for a bar target — the

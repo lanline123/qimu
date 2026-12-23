@@ -181,7 +181,7 @@ impl App {
         // (App::ui reaps a finished show before any start
         // can be issued); this keeps the replacement true
         // at the ownership point.
-        let inherited_fullscreen = self.close_show_slot();
+        self.close_show_slot();
         // Presenter dual-screen arrangement (user ruling
         // 2026-12-01, screen swap): with a second display
         // connected, a Presenter start asks the guest to open
@@ -203,16 +203,7 @@ impl App {
         let t0 = std::time::Instant::now();
         let mut show = match hosted_show::HostedShow::start(title, bytes, mode, from, None, presenter_pos) {
             Ok(show) => show,
-            Err(e) => {
-                // No successor to inherit the replaced show's
-                // fullscreen entry: restore the window here.
-                if inherited_fullscreen {
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                    }
-                }
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         };
         crate::perf_log(&format!(
             "show.byte title={} deck_bytes={} load_ms={}",
@@ -220,11 +211,9 @@ impl App {
             bytes.len(),
             t0.elapsed().as_millis()
         ));
-        if inherited_fullscreen {
-            show.inherit_fullscreen();
-        } else if let Some(ctx) = &self.egui_ctx {
-            show.request_fullscreen(ctx);
-        }
+        show.set_audience_pos(
+            self.audience_window_pos(matches!(mode, DcMode::Presenter)),
+        );
         let d = show.damage;
         // A live show owns the window; a standing bar preload
         // for another target must not hold its model (or keep
@@ -256,7 +245,7 @@ impl App {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
         let prepared = PreparedShow::build(&mut self.show_models, spec, &|| false)?;
-        self.adopt_prepared_show(title, prepared, mode, from, false, false)
+        self.adopt_prepared_show(title, prepared, mode, from, false)
             .map(|_| ())
     }
 
@@ -266,12 +255,8 @@ impl App {
     /// `presented` says the pending wait already presented
     /// the start thumbnail opaque on the top layer, so the
     /// stage reveal keeps that exact picture and crossfades
-    /// it blur-to-clear over the guest. `entered_fullscreen`
-    /// says the
-    /// pending wait already sent the fullscreen command for
-    /// this window: sending it again while the native resize
-    /// is still in flight (the viewport flag not yet updated)
-    /// restarts the resize the picture is meant to cover.
+    /// it blur-to-clear over the guest, in the audience
+    /// window the pending wait already opened.
     fn adopt_prepared_show(
         &mut self,
         title: &str,
@@ -279,7 +264,6 @@ impl App {
         mode: DcMode,
         from: usize,
         presented: bool,
-        entered_fullscreen: bool,
     ) -> Result<u128, String> {
         let adopt_started = std::time::Instant::now();
         let PreparedShow { doc, build_damage, notice, started, preview, timings: _ } = prepared;
@@ -290,7 +274,7 @@ impl App {
         // road's start (see start_hosted_show) — after the
         // build, so a build failure leaves an occupied
         // slot untouched.
-        let inherited_fullscreen = self.close_show_slot();
+        self.close_show_slot();
         let (arranged, presenter_pos) = if matches!(mode, DcMode::Presenter) {
             match self.presenter_arrange_screens() {
                 Some(pos) => (true, Some(pos)),
@@ -309,20 +293,12 @@ impl App {
             presenter_pos,
         ) {
             Ok(show) => show,
-            // No restore here: the caller's fallback may still
-            // adopt a show into the fullscreen window, and the
-            // pending landing restores it if none lands.
             Err(e) => return Err(e),
         };
         show.set_start_preview(from, preview, presented);
-        if entered_fullscreen || inherited_fullscreen {
-            // The host already sent the enter command; the
-            // guest sends no duplicate (host-owned
-            // fullscreen) and this show owes the exit.
-            show.inherit_fullscreen();
-        } else if let Some(ctx) = &self.egui_ctx {
-            show.request_fullscreen(ctx);
-        }
+        show.set_audience_pos(
+            self.audience_window_pos(matches!(mode, DcMode::Presenter)),
+        );
         let d = show.damage;
         self.harvest_preload();
         self.view_slots.show = Some(show);
@@ -427,6 +403,29 @@ impl App {
     /// point is egui screen points — physical ÷ screen 2's
     /// own scale factor, inset from its top-left corner — the
     /// unit `ViewportBuilder::with_position` speaks.
+    /// Where the audience window opens: presenter mode
+    /// keeps the established arrangement (audience on the
+    /// primary display, presenter window on screen 2);
+    /// play opens on the display the main window is on.
+    /// The point is egui screen points, inset from the
+    /// display's top-left — the unit
+    /// `ViewportBuilder::with_position` speaks; the builder
+    /// is fullscreen, so the window fills that display.
+    pub(crate) fn audience_window_pos(&self, presenter: bool) -> Option<egui::Pos2> {
+        let window = self.winit_window.clone()?;
+        let target = if presenter {
+            window.primary_monitor()
+        } else {
+            window.current_monitor().or_else(|| window.primary_monitor())
+        }?;
+        let scale = target.scale_factor() as f32;
+        let pos = target.position();
+        Some(egui::pos2(
+            pos.x as f32 / scale + 40.0,
+            pos.y as f32 / scale + 40.0,
+        ))
+    }
+
     pub(crate) fn presenter_arrange_screens(&mut self) -> Option<egui::Pos2> {
         let window = self.winit_window.clone()?;
         let monitors: Vec<winit::monitor::MonitorHandle> = window.available_monitors().collect();

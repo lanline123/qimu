@@ -914,8 +914,9 @@ impl App {
             .iter()
             .map(|page| ((page.version_id.clone(), page.slot), page.note.clone()))
             .unzip();
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        // The show opens in its own fullscreen window
+        // (overlay_ui); the main window is untouched.
+        let _ = ui;
         self.overlays.push(Overlay::Present(PresentState::new(
             s(detail, "title"),
             pages,
@@ -925,11 +926,6 @@ impl App {
         )));
     }
 
-    pub(crate) fn end_present(&mut self, ui: &egui::Ui) {
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-    }
-
     pub(crate) fn present_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -937,7 +933,14 @@ impl App {
         mut p: PresentState,
     ) -> Option<Overlay> {
         if p.pages.is_empty() {
-            self.end_present(ui);
+            return None;
+        }
+        // Esc / window close ends the show (the context
+        // menu owns Esc while it is open).
+        if ui.input(|i| {
+            i.viewport().close_requested()
+                || (!p.menu_open && i.key_pressed(egui::Key::Escape))
+        }) {
             return None;
         }
         // Navigation input: → / ↓ / Space / Enter advance, ← / ↑
@@ -1125,7 +1128,6 @@ impl App {
             p.toggle_speaker();
         }
         if exit {
-            self.end_present(ui);
             return None;
         }
         Some(Overlay::Present(p))

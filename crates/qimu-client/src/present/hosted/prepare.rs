@@ -468,15 +468,10 @@ pub(crate) struct PendingShow {
     /// instant would count idle browsing time as queueing.
     queued_at: Instant,
     request: Arc<BarShow>,
-    /// The early first frame already took the window
-    /// fullscreen (user ruling 2026-12-23, superseding the
-    /// black wait: no fullscreen and no black before the
-    /// first frame is ready — the host page stays up).
-    /// Only set when this wait sent the fullscreen
-    /// command; a window the user already had fullscreen
-    /// is never taken over or handed back. The landing
-    /// must return the window when no show adopts.
-    entered_fullscreen: bool,
+    /// Where the audience window opens (see
+    /// `HostedShow::audience_pos`); computed when the
+    /// thumbnail first presents.
+    audience_pos: Option<egui::Pos2>,
     /// The early first frame, once drawn: the start
     /// thumbnail opens instantly on the top layer, opaque
     /// and stretched to fill — no fade-in, no host-page
@@ -485,10 +480,10 @@ pub(crate) struct PendingShow {
     /// downsampled (blurred) picture the stage later
     /// crossfades out over the guest's sharp frame.
     preview_texture: Option<egui::TextureHandle>,
-    /// A thumbnail frame has actually presented, so the
-    /// fullscreen command may go out behind it and the
-    /// landing keeps the picture. Inherited whole by a
-    /// speculative retry, like the picture itself.
+    /// A thumbnail frame has actually presented in the
+    /// audience window, so the landing keeps the picture.
+    /// Inherited whole by a speculative retry, like the
+    /// picture itself.
     preview_presented: bool,
     preview_frame_logged: bool,
     cancelled: Arc<AtomicBool>,
@@ -759,24 +754,18 @@ impl App {
             return PendingPoll::Waiting;
         };
         let ctx = ui.ctx().clone();
-        // No black screen, no loading UI (user ruling
-        // 2026-12-23, superseding the fullscreen-black
-        // wait): while preparation runs, this poll draws
-        // nothing and the host page renders exactly as it
-        // was; the window switches to fullscreen only in
-        // the frame the first picture — the early start
-        // thumbnail, or the adopted guest itself — is
-        // drawn. Escape cancels the wait throughout.
-        // Presenter mode shares this seat: the audience
-        // window is this root window, so it likewise keeps
-        // the host page until the first frame, and the
-        // presenter window opens at adoption as before.
+        // The show opens in its own new fullscreen window;
+        // the main window is completely untouched (user
+        // ruling 2026-12-23). While preparation runs this
+        // poll draws nothing until the start thumbnail
+        // exists, then presents it opaque in the audience
+        // window. Escape (either window) cancels the wait;
+        // cancelling drops the pending, the audience window
+        // closes by not being drawn, and the main window
+        // is exactly as it was.
         // The receiver belongs only to this opening. A cancelled worker
         // cannot start playback, even after an immediate retry.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if pending.entered_fullscreen {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            }
             ctx.request_repaint();
             return PendingPoll::Waiting;
         }
@@ -811,19 +800,6 @@ impl App {
                     ctx.request_repaint_after(std::time::Duration::from_millis(250));
                     return PendingPoll::Waiting;
                 };
-                // The fullscreen command goes out only
-                // after a thumbnail frame has presented: the
-                // compositor then holds that opaque frame
-                // (stretched) through the native resize
-                // instead of the host page or the desktop.
-                // One frame of delay, no visible cost.
-                if pending.preview_presented
-                    && !pending.entered_fullscreen
-                    && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                    pending.entered_fullscreen = true;
-                }
                 if !pending.preview_frame_logged {
                     pending.preview_frame_logged = true;
                     crate::perf_log(&format!(
@@ -831,19 +807,43 @@ impl App {
                         pending.queued_at.elapsed().as_millis()
                     ));
                 }
-                // The thumbnail opens instantly on the top
-                // layer: opaque, stretched to fill, no
-                // fade-in (user ruling 2026-12-23,
-                // simplified form). It holds until the
-                // guest lands and crossfades blur to clear.
-                pending.preview_presented = true;
-                let full = ui.max_rect();
-                ui.painter().image(
-                    texture.id(),
-                    full,
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
+                // The thumbnail opens instantly in the new
+                // audience window: opaque, stretched to
+                // fill, no fade-in. It holds until the
+                // guest lands in the same window and
+                // crossfades blur to clear. Escape or the
+                // window's close request cancels the wait.
+                if pending.audience_pos.is_none() {
+                    pending.audience_pos = self.audience_window_pos(
+                        matches!(pending.request.mode, DcMode::Presenter),
+                    );
+                }
+                let mut cancel = false;
+                ctx.show_viewport_immediate(
+                    crate::hosted_show::audience_viewport_id(),
+                    crate::hosted_show::audience_builder(pending.audience_pos),
+                    |ui, _| {
+                        cancel = ui.input(|i| {
+                            i.viewport().close_requested()
+                                || i.key_pressed(egui::Key::Escape)
+                        });
+                        let full = ui.max_rect();
+                        ui.painter().image(
+                            texture.id(),
+                            full,
+                            egui::Rect::from_min_max(
+                                egui::Pos2::ZERO,
+                                egui::pos2(1.0, 1.0),
+                            ),
+                            egui::Color32::WHITE,
+                        );
+                    },
                 );
+                if cancel {
+                    ctx.request_repaint();
+                    return PendingPoll::Waiting;
+                }
+                pending.preview_presented = true;
                 self.pending_show = Some(pending);
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 return PendingPoll::Presented;
@@ -884,15 +884,11 @@ impl App {
                 // Without a presented frame the host page
                 // simply stays up through the retry.
                 if let Some(next) = self.pending_show.as_mut() {
-                    next.entered_fullscreen = pending.entered_fullscreen;
+                    next.audience_pos = pending.audience_pos;
                     next.preview_texture = pending.preview_texture.take();
                     next.preview_presented = pending.preview_presented;
                     next.preview_frame_logged = pending.preview_frame_logged;
                     next.queued_at = pending.queued_at;
-                } else if pending.entered_fullscreen && self.view_slots.show.is_none() {
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                    }
                 }
                 return;
             }
@@ -905,7 +901,6 @@ impl App {
         // blur-to-clear (a ready preload adopted in the
         // click frame arms it opaque instead).
         let presented = pending.presented();
-        let entered_fullscreen = pending.entered_fullscreen;
         let mut adopted: Option<(usize, ShowTimings, u128)> = None;
         let result = result.and_then(|ready| {
             let Some(ready) = ready else { return Ok(false) };
@@ -925,7 +920,6 @@ impl App {
                 request.mode,
                 from,
                 presented,
-                entered_fullscreen,
             )?;
             adopted = Some((pages, timings, adopt_ms));
             Ok(true)
@@ -958,15 +952,6 @@ impl App {
                 request.fallback(self, ui);
             }
             Ok(false) => request.fallback(self, ui),
-        }
-        // The early first frame took fullscreen before any
-        // show existed; if the landing (or its fallback)
-        // adopted no show, give the window back instead of
-        // stranding it fullscreen on a stale picture.
-        if pending.entered_fullscreen && self.view_slots.show.is_none() {
-            if let Some(ctx) = &self.egui_ctx {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            }
         }
     }
 }
@@ -1022,7 +1007,7 @@ impl PendingShow {
             rx,
             speculative,
             preload_hit: false,
-            entered_fullscreen: false,
+            audience_pos: None,
             preview_texture: None,
             preview_presented: false,
             preview_frame_logged: false,
