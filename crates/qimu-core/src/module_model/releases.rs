@@ -785,6 +785,59 @@ impl Store {
         {
             return Err("该位置已恢复或已修改".into());
         }
+        // A replacement takes the missing entry's seat, so it
+        // must obey the same slot rule as every other entry
+        // write: one latest slot per module and one fixed
+        // slot per version across the whole release. The
+        // pick session cannot see the release's surviving
+        // entries (its taken set is empty on this road), so
+        // the guard lives here; a consumed version is not a
+        // live formal either, however formal its row reads.
+        let mut taken: std::collections::HashSet<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT module_id,version_id,policy_json FROM module_index_entries
+                     WHERE commit_id=?1 AND position<>?2",
+                )
+                .map_err(db)?;
+            let rows = stmt
+                .query_map(params![commit, pos], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(db)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db)?;
+            rows.into_iter()
+                .map(|(module_id, version_id, policy)| {
+                    (
+                        module_id,
+                        entry_slot_key(entry_policy_is_latest(&policy), &version_id),
+                    )
+                })
+                .collect()
+        };
+        let mut checked = Vec::with_capacity(replacements.len());
+        for row in replacements {
+            let v = self
+                .get_module_version(&row.version_id)?
+                .filter(|v| v.trashed_ms.is_none() && v.kind == VersionKind::Formal)
+                .filter(|v| {
+                    resolve_version_id(&tx, &v.id).map(|id| id == v.id).unwrap_or(false)
+                })
+                .ok_or("请选择可用的正式版")?;
+            let slot = (
+                v.module_id.clone(),
+                entry_slot_key(entry_policy_is_latest(&row.policy_json), &v.id),
+            );
+            if !taken.insert(slot) {
+                return Err("所选模块已在本演示中，同一版本槽不能重复".into());
+            }
+            checked.push(v);
+        }
         let now = crate::auth::now_ms();
         let next = crate::auth::new_id("ic");
         if tx.execute("INSERT INTO module_index_commits SELECT ?1,c.index_id,t.branch,c.id,'system','修复缺失模块',?2
@@ -793,11 +846,7 @@ impl Store {
         tx.execute("INSERT INTO module_index_entries SELECT ?1,CASE WHEN position>?2 THEN position+?3 ELSE position END,
             module_id,version_id,language,policy_json,entry_json FROM module_index_entries WHERE commit_id=?4 AND position<>?2",
             params![next,pos,replacements.len() as i64-1,commit]).map_err(db)?;
-        for (offset, row) in replacements.iter().enumerate() {
-            let v = self
-                .get_module_version(&row.version_id)?
-                .filter(|v| v.trashed_ms.is_none() && v.kind == VersionKind::Formal)
-                .ok_or("请选择可用的正式版")?;
+        for (offset, (row, v)) in replacements.iter().zip(checked.iter()).enumerate() {
             let payload = serde_json::json!({"module_id":v.module_id,"version_id":v.id,"entry_id":crate::auth::new_id("entry"),"language":row.language});
             tx.execute(
                 "INSERT INTO module_index_entries VALUES(?1,?2,?3,?4,?5,?6,?7)",

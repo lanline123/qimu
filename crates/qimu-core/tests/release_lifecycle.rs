@@ -630,3 +630,84 @@ fn restoring_index_resyncs_other_owners_show_anchor() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn repairing_a_missing_release_entry_refuses_a_duplicate_slot() {
+    // 65ee4981 audit: the replace pick session carries no
+    // taken set for a release, so repair itself must refuse
+    // a replacement whose slot a surviving entry already
+    // holds — otherwise one module lands twice in the deck.
+    let root = temp_root("release-repair-dup");
+    let mut s = Store::open(&root).unwrap();
+    let import = |s: &mut Store, name: &str, page: &str| {
+        let module = s.create_module_record(name, "").unwrap();
+        let deck = deck_bytes(&[page], None);
+        let opened = s.open_module_import(&deck, Some("zh"), "deck").unwrap();
+        let (version, _) = s.commit_module_import(&module.id, &opened, &deck).unwrap();
+        (module.id, version.id)
+    };
+    let (module_a, version_a) = import(&mut s, "模块甲", "甲页");
+    let (module_b, version_b) = import(&mut s, "模块乙", "乙页");
+    let (module_c, version_c) = import(&mut s, "模块丙", "丙页");
+    let entry = |version: &str, module: &str, id: &str| {
+        qimu_core::module_model::ModuleIndexEntry {
+            version_id: version.to_string(),
+            language: "zh".to_string(),
+            policy_json: "{\"mode\":\"latest\"}".to_string(),
+            entry_json: serde_json::json!({
+                "entry_id": id, "module_id": module, "version_id": version,
+            })
+            .to_string(),
+        }
+    };
+    let index = s.create_module_index_in_group("索引", "g1", "").unwrap();
+    let commit = s
+        .commit_module_index_entries(
+            &index.id,
+            "main",
+            "tester",
+            "c1",
+            &[
+                entry(&version_a, &module_a, "e-a"),
+                entry(&version_b, &module_b, "e-b"),
+            ],
+        )
+        .unwrap();
+    let show = s
+        .publish_local_release(&index.id, "main", &commit, "tester")
+        .unwrap();
+    let tag = s.showroom_release_history(&show).unwrap().remove(0);
+    // Empty module A: its only formal goes to the bin, the
+    // release entry becomes a missing placeholder.
+    s.delete_module_version(&version_a).unwrap();
+    let missing = s.missing_release_entries(&tag.id).unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].0, 0);
+    // Replacing with module B duplicates B's latest slot.
+    let err = s
+        .repair_release_entry(
+            &tag.id,
+            &tag.commit_id,
+            0,
+            &[entry(&version_b, &module_b, "e-repair")],
+        )
+        .unwrap_err();
+    assert!(err.contains("重复"), "{err}");
+    assert_eq!(s.missing_release_entries(&tag.id).unwrap().len(), 1);
+    // A fresh module repairs cleanly and no entry is lost.
+    let next = s
+        .repair_release_entry(
+            &tag.id,
+            &tag.commit_id,
+            0,
+            &[entry(&version_c, &module_c, "e-repair")],
+        )
+        .unwrap();
+    let entries = s.read_module_index_entries(&next).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].version_id, version_c);
+    assert_eq!(entries[1].version_id, version_b);
+    assert!(s.missing_release_entries(&tag.id).unwrap().is_empty());
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
