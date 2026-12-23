@@ -691,7 +691,7 @@ impl App {
                                     // helper's; this face keeps only
                                     // its rect bookkeeping and its
                                     // outcomes.
-                                    let (rect, want_new, want_import) = empty_group_row(
+                                    let (rect, want_new, want_import) = empty_placeholder_card(
                                         ui,
                                         wall_w,
                                         tr("新建索引"),

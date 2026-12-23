@@ -2416,7 +2416,7 @@ impl App {
                                 // the measured create-entry pair are
                                 // the helper's; this face keeps only
                                 // its rect bookkeeping and its acts.
-                                let (rect, want_new, want_import) = empty_group_row(
+                                let (rect, want_new, want_import) = empty_placeholder_card(
                                     ui,
                                     wall_w,
                                     tr("新建模块"),

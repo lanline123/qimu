@@ -325,28 +325,6 @@ pub(super) fn body_frame() -> egui::Frame {
 /// entry wall, #31's empty language groups and version
 /// list, and the search page's no-result line all read
 /// through here instead of hand-rolling the same label.
-pub(super) fn empty_group_row(
-    ui: &mut egui::Ui,
-    wall_w: f32,
-    new_label: &str,
-    import_label: Option<&str>,
-) -> (egui::Rect, bool, bool) {
-    let row = egui::Frame::NONE
-        .fill(palette_color(CARD_BG))
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.set_width((wall_w - 20.0).max(1.0));
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(tr("拖放到此处"));
-                let create = btn_default(ui, new_label).clicked();
-                let import = import_label.is_some_and(|label| btn_default(ui, label).clicked());
-                (create, import)
-            }).inner
-        });
-    (row.response.rect, row.inner.0, row.inner.1)
-}
-
 pub(super) fn empty_note(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(palette_color(TEXT_WEAK)));
 }
