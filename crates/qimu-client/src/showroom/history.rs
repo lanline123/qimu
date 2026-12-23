@@ -342,14 +342,14 @@ impl App {
 
     pub(crate) fn upload_release_cover(&mut self, id: &str) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("封面图片", &["jpg", "jpeg", "png"])
+            .add_filter(tr("封面图片"), &["jpg", "jpeg", "png"])
             .pick_file()
         else {
             return;
         };
         let result = (|| -> Result<Vec<u8>, String> {
             if path.metadata().map_err(|e| e.to_string())?.len() > 10 * 1024 * 1024 {
-                return Err("封面图片不得超过 10 MB".into());
+                return Err(tr("封面图片不得超过 10 MB").into());
             }
             let img = image::ImageReader::open(path)
                 .map_err(|e| e.to_string())?
@@ -390,7 +390,7 @@ impl App {
         };
         let mut open = true;
         let mut picked = None;
-        egui::Window::new("选择封面页面")
+        egui::Window::new(tr("选择封面页面"))
             .open(&mut open)
             .collapsible(false)
             .show(ctx, |ui| {

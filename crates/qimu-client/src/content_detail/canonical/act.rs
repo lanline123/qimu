@@ -249,7 +249,7 @@ impl App {
                     // trashed here invalidates its list.
                     self.trash.loaded = false;
                     let count=result["converted"].as_i64().unwrap_or(0);
-                    if count>0 {return Ok(Some(format!("版本已移入回收站，{count} 处引用已改为跟随最新版本。无正式版本时保留占位。")))}
+                    if count>0 {return Ok(Some(craft_i18n::fmt(tr("版本已移入回收站，{count} 处引用已改为跟随最新版本。无正式版本时保留占位。"),&[("count",&count.to_string())])))}
                     Ok(Some(tr("版本已移入回收站").to_string()))
                 }
                 CanonicalAct::RestoreVersion(version_id) => {

@@ -2143,7 +2143,7 @@ pub(super) async fn sync_show_links(client:RemoteClient,snap:RouteSnap,user:Stri
                 let server=snap.server.clone();
                 let token=snap.token.clone();
                 let Ok(Ok(tid))=tokio::task::spawn_blocking(move||
-                    crate::transfer::upload_payload(&server,token.as_deref(),"share_upload","更新分享",&bytes)).await else{continue};
+                    crate::transfer::upload_payload(&server,token.as_deref(),"share_upload",tr("更新分享"),&bytes)).await else{continue};
                 body["transfer_id"]=json!(tid);
             }else{body["data_base64"]=json!(b64e(&bytes));}
         }

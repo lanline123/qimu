@@ -109,28 +109,28 @@ impl App {
 
     pub(crate) fn confirm_skip(&mut self, names: &[String], pages: usize) -> bool {
         if pages==0 {self.say(tr("没有可放映的页面，请恢复或替换缺失模块").to_string());return false}
-        if !names.is_empty(){self.msg=format!("放映已跳过 {} 个不可用模块",names.len())}
+        if !names.is_empty(){self.msg=craft_i18n::fmt(tr("放映已跳过 {n} 个不可用模块"),&[("n",&names.len().to_string())])}
         true
     }
 
     pub(crate) fn confirm_partial_export(&mut self,id:&str,show:bool)->bool{
         let names=if show && id.contains('@'){
             let Some(row)=self.find_showroom_item(id) else{
-                self.msg="无法确认该历史版本的缺失模块，已取消导出".into();return false};
+                self.msg=tr("无法确认该历史版本的缺失模块，已取消导出").into();return false};
             let Some(pres)=self.canon_item_presentation(&row) else{
-                self.msg="无法确认该历史版本的缺失模块，已取消导出".into();return false};
+                self.msg=tr("无法确认该历史版本的缺失模块，已取消导出").into();return false};
             pres.missing_modules
         }else{self.missing_names(id,show)};
         if names.is_empty(){return true}
         if show{
             if let Some(item)=self.find_showroom_item(id){
                 if self.canon_item_presentation(&item).is_some_and(|p|p.page_count()==0){
-                    self.msg="没有可导出的页面".into();return false
+                    self.msg=tr("没有可导出的页面").into();return false
                 }
             }
         }
-        rfd::MessageDialog::new().set_title("导出前检查")
-            .set_description(format!("以下模块不可用：{}。跳过并导出其余内容？",names.join("、")))
+        rfd::MessageDialog::new().set_title(tr("导出前检查"))
+            .set_description(craft_i18n::fmt(tr("以下模块不可用：{names}。跳过并导出其余内容？"),&[("names",&names.join("、"))]))
             .set_buttons(rfd::MessageButtons::OkCancel).show()==rfd::MessageDialogResult::Ok
     }
 

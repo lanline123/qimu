@@ -1824,7 +1824,7 @@ impl App {
                 ui.ctx(),
                 egui::Id::new("canon_trash_confirm"),
                 crate::modal_kit::ConfirmSpec::new(&title, &body, tr("恢复")),
-                available.then_some((&mut restore_locks,"同时恢复未手动调整的原有锁定关系")),
+                available.then_some((&mut restore_locks,tr("同时恢复未手动调整的原有锁定关系"))),
             );
             ui.data_mut(|d|if matches!(result,crate::modal_kit::ConfirmOutcome::Pending){
                 d.insert_temp(option_id,restore_locks);

@@ -2165,3 +2165,23 @@
 	删除演示版本	Delete presentation version
 	最后一个版本将随演示移入回收站。	The last version goes to the recycle bin with the presentation.
 	从演示中移除此版本，索引中的 Tag 不受影响。	Remove this version from the presentation; the tag in the index is unaffected.
+	版本已移入回收站，{count} 处引用已改为跟随最新版本。无正式版本时保留占位。	Version moved to the recycle bin; {count} references now follow the latest version. A placeholder remains when no formal version is left.
+	文件夹内的索引、模块和产品将一起移入回收站。	Indexes, modules and products in this folder will move to the recycle bin together.
+	移除 Tag（保留演示版本）	Remove tag (keep presentation version)
+	没有可发布的模块	No module can be published
+	发布到本机演示	Publish to local presentations
+	以下模块不可用，将保留占位，放映时跳过：{names}。继续发布？	These modules are unavailable and will be kept as placeholders, skipped during playback: {names}. Publish anyway?
+	已取消发布	Publishing cancelled
+	缺失模块已变化，请重新发布	The missing modules changed; please publish again
+	放映已跳过 {n} 个不可用模块	Playback skipped {n} unavailable modules
+	无法确认该历史版本的缺失模块，已取消导出	Could not confirm this historical version's missing modules; export cancelled
+	导出前检查	Export check
+	以下模块不可用：{names}。跳过并导出其余内容？	These modules are unavailable: {names}. Skip them and export the rest?
+	更新分享	Updating share
+	{pos} · {name} · 暂无可用版本	{pos} · {name} · No version available
+	封面图片	Cover image
+	封面图片不得超过 10 MB	Cover image must not exceed 10 MB
+	选择封面页面	Choose cover page
+	上传封面图片	Upload cover image
+	恢复默认封面	Restore default cover
+	同时恢复未手动调整的原有锁定关系	Also restore the original locks that were not manually adjusted

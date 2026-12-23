@@ -107,7 +107,7 @@ pub(super) fn tr(source: &str) -> &str {
 /// in step, and every tr() literal covered.
 ///
 /// The hardcoded-Chinese scan is a ratchet, not a zero
-/// gate: 3105 occurrences of CJK string literals bypass
+/// gate: 3090 occurrences of CJK string literals bypass
 /// tr() today — format! templates, error text, label
 /// tables routed dynamically, data comparisons. Routing
 /// them all is a migration of its own; the baseline
@@ -140,7 +140,11 @@ mod catalog_tests {
     /// library_discovery error strings are routed through
     /// tr(), and fault_tests.rs (4 occurrences) is a test
     /// file, excluded above. 3092 + 16 - 1 - 2 = 3105.
-    const HARDCODED_CJK_BASELINE: usize = 3105;
+    /// 65ee4981/92165bde/de09250c then added 15 net
+    /// hardcoded literals (3120); the audit batch routed
+    /// 30 occurrences (those batches' UI text plus its
+    /// own) through tr(), so 3120 - 30 = 3090.
+    const HARDCODED_CJK_BASELINE: usize = 3090;
 
     type Row = (String, String, String); // context, source, translation
 

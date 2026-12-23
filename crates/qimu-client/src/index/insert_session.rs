@@ -328,7 +328,7 @@ impl App {
         }
         if release {
             let result=(||->Result<String,String>{
-                let local=self.local.as_ref().ok_or("本地库未打开")?;
+                let local=self.local.as_ref().ok_or(tr("本地库未打开"))?;
                 let rows:Vec<qimu_core::module_model::ModuleIndexEntry>=serde_json::from_value(Value::Array(landed)).map_err(|e|e.to_string())?;
                 let store=local.store.lock().unwrap();
                 store.repair_release_entry(&session.index_id,&seed.branch,pos,&rows)

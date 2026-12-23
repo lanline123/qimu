@@ -302,8 +302,8 @@ impl App {
                                         let mut name=ui.data(|d|d.get_temp::<String>(draft)).unwrap_or_else(||(*caption).to_string());
                                         ui.add(egui::TextEdit::singleline(&mut name).char_limit(32));
                                         ui.data_mut(|d|d.insert_temp(draft,name.clone()));
-                                        let change=ui.button("重命名 Tag").clicked();
-                                        let delete=ui.button("移除 Tag（保留演示版本）").clicked();
+                                        let change=ui.button(tr("重命名 Tag")).clicked();
+                                        let delete=ui.button(tr("移除 Tag（保留演示版本）")).clicked();
                                         if change||delete{
                                             let body=json!({"branch":branch,"commit_id":commit_id,"label":name,"remove":delete});
                                             match self.call_work("POST",&format!("/v1/module-indexes/{index_id}/tags/manage"),Some(body)){

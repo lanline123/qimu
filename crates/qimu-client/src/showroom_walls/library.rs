@@ -874,11 +874,11 @@ impl App {
             nodes.push(CardMenuNode::item(3, tr("撤回分享")));
         }
         if !s(e,"release_number").is_empty(){
-            nodes.push(CardMenuNode::item(40,"历史版本"));
-            nodes.push(CardMenuNode::item(41,"选择封面页面"));
-            nodes.push(CardMenuNode::item(42,"上传封面图片"));
-            nodes.push(CardMenuNode::item(43,"恢复默认封面"));
-            nodes.push(CardMenuNode::item(44,"恢复默认名称"));
+            nodes.push(CardMenuNode::item(40,tr("历史版本")));
+            nodes.push(CardMenuNode::item(41,tr("选择封面页面")));
+            nodes.push(CardMenuNode::item(42,tr("上传封面图片")));
+            nodes.push(CardMenuNode::item(43,tr("恢复默认封面")));
+            nodes.push(CardMenuNode::item(44,tr("恢复默认名称")));
         }
         match card_context_menu(&signals.response, 160.0, &nodes) {
             Some(40)=>self.open_release_history(&lid),

@@ -757,30 +757,30 @@
         assert_eq!(list_trashed_indexes(&conn).unwrap().len(), 1);
         // While binned: references stand, the main-index
         // seat is vacated but remembered.
-        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(count("SELECT count(*) FROM product_materials"), 1);
-        assert_eq!(count("SELECT count(*) FROM shares"), 2);
-        assert_eq!(count("SELECT count(*) FROM link_shares"), 2);
-        assert_eq!(count("SELECT count(*) FROM folders WHERE main_index_id IS NULL"), 1);
-        assert_eq!(count("SELECT count(*) FROM index_folder_links"), 1);
+        fn count(conn: &Connection, sql: &str) -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() }
+        assert_eq!(count(&conn, "SELECT count(*) FROM product_materials"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM shares"), 2);
+        assert_eq!(count(&conn, "SELECT count(*) FROM link_shares"), 2);
+        assert_eq!(count(&conn, "SELECT count(*) FROM folders WHERE main_index_id IS NULL"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM index_folder_links"), 1);
         // Restore returns the seat and drops the memory.
         restore_index(&conn, &index.id).unwrap();
         assert!(get_index(&conn, &index.id).unwrap().is_some());
-        assert_eq!(count("SELECT count(*) FROM folders WHERE main_index_id IS NOT NULL"), 1);
-        assert_eq!(count("SELECT count(*) FROM index_folder_links"), 0);
+        assert_eq!(count(&conn, "SELECT count(*) FROM folders WHERE main_index_id IS NOT NULL"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM index_folder_links"), 0);
         // Purge clears exactly this index's share and
         // link-share rows; the other index's rows and the
         // product material (now an empty placeholder) stand,
         // and no seat memory is left behind.
         delete_index(&mut conn, &index.id).unwrap();
         purge_index(&mut conn, &index.id).unwrap();
-        assert_eq!(count("SELECT count(*) FROM shares WHERE id='sh1'"), 0);
-        assert_eq!(count("SELECT count(*) FROM shares WHERE id='sh2'"), 1);
-        assert_eq!(count("SELECT count(*) FROM link_shares WHERE token_hash='lh1'"), 0);
-        assert_eq!(count("SELECT count(*) FROM link_shares WHERE token_hash='lh2'"), 1);
-        assert_eq!(count("SELECT count(*) FROM product_materials"), 1);
-        assert_eq!(count("SELECT count(*) FROM folders WHERE main_index_id IS NULL"), 1);
-        assert_eq!(count("SELECT count(*) FROM index_folder_links"), 0);
+        assert_eq!(count(&conn, "SELECT count(*) FROM shares WHERE id='sh1'"), 0);
+        assert_eq!(count(&conn, "SELECT count(*) FROM shares WHERE id='sh2'"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM link_shares WHERE token_hash='lh1'"), 0);
+        assert_eq!(count(&conn, "SELECT count(*) FROM link_shares WHERE token_hash='lh2'"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM product_materials"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM folders WHERE main_index_id IS NULL"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM index_folder_links"), 0);
     }
 
     #[test]

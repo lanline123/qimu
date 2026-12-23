@@ -129,12 +129,12 @@ impl App {
                 for (pos,mid,name,restore) in missing{
                     egui::Frame::group(ui.style()).show(ui,|ui|{
                         ui.horizontal_wrapped(|ui|{
-                            ui.strong(format!("{} · {} · 暂无可用版本",pos+1,name));
-                            if restore && ui.button("恢复模块").clicked(){self.restore_missing_module(&mid);refresh=true;}
-                            if ui.button("替换模块").clicked(){
+                            ui.strong(craft_i18n::fmt(tr("{pos} · {name} · 暂无可用版本"),&[("pos",&(pos+1).to_string()),("name",&name)]));
+                            if restore && ui.button(tr("恢复模块")).clicked(){self.restore_missing_module(&mid);refresh=true;}
+                            if ui.button(tr("替换模块")).clicked(){
                                 self.release_replace_open(release.clone(),commit.clone(),pos,mid);
                             }
-                            if ui.button("移除引用").clicked(){
+                            if ui.button(tr("移除引用")).clicked(){
                                 if let Some(local)=&self.local{
                                     let store=local.store.lock().unwrap();
                                     match store.repair_release_entry(&release,&commit,pos,&[]){
