@@ -3,6 +3,37 @@
 use crate::*;
 use super::*;
 
+#[test]
+fn library_release_chip_is_clickable_and_skips_missing_numbers() {
+    let ctx = egui::Context::default();
+    let item = json!({"release_number": "v1.2.3"});
+    let mut pos = egui::Pos2::ZERO;
+    for press in [None, Some(true), Some(false)] {
+        let mut input = egui::RawInput::default();
+        if let Some(pressed) = press {
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            let before = ui.cursor();
+            assert!(!version_chip(ui, "", true));
+            assert_eq!(ui.cursor(), before);
+            let clicked = card_tag_row_with_link(ui, &CardTags::default(), &s(&item, "release_number"), |ui| {
+                let rect = ui.min_rect();
+                assert_eq!(rect.height(), CARD_CHIP_HEIGHT);
+                pos = rect.center();
+            });
+            assert_eq!(clicked, press == Some(false));
+        });
+        output.textures_delta.clear();
+    }
+}
+
 impl App {
     pub(crate) fn library_view(&mut self, ui: &mut egui::Ui) {
         // The wall always renders every source group (the
@@ -187,7 +218,7 @@ impl App {
                     &fav_items,
                     |app, ui, e, width| {
                         let item_id = s(e, "item_id");
-                        let (cover, cover_fb) = app.library_cover(&item_id);
+                        let cover = app.library_cover(&item_id);
                         let selected = selection_contains(
                             &app.showroom.selected_card,
                             &app.showroom.multi,
@@ -213,9 +244,6 @@ impl App {
                             CardVariant::Normal,
                             app.showroom_cut(&item_id),
                             |app, ui| {
-                                if let Some(show) = app.release_button(ui, e) {
-                                    app.open_release_history(&show);
-                                }
                                 let pages = app
                                     .showroom_live
                                     .iter()
@@ -228,10 +256,9 @@ impl App {
                                 // tag set.
                                 let tags = CardTags {
                                     pages,
-                                    missing: cover_fb && !cover.is_empty(),
-                                    ..Default::default()
+                                    ..app.showroom_language_tags(&item_id)
                                 };
-                                card_tag_row(ui, &tags, |ui| {
+                                if card_tag_row_with_link(ui, &tags, &s(e, "release_number"), |ui| {
                                     app.missing_chip(ui, &item_id, true);
                                     // Bottom-to-top review
                                     // chip (ruling
@@ -270,7 +297,9 @@ impl App {
                                             egui::RichText::new(folder).small().weak(),
                                         );
                                     }
-                                });
+                                }) {
+                                    app.open_release_history(&item_id);
+                                }
                             },
                         );
                         // Prototype #3 card form: no visible
@@ -644,7 +673,7 @@ impl App {
         // resolved version (`local_row_cover`), with the
         // wall language-follow fallback flag riding along.
         // A legacy row resolves no cover.
-        let (cover, cover_fb) =
+        let (cover, _) =
             local_row_cover(e, &self.pref_lang()).unwrap_or_default();
         let lid = s(e, "id");
         let shortcut = e["release_shortcut"].as_bool().unwrap_or(false);
@@ -665,12 +694,9 @@ impl App {
             &lid,
             None,
             selected,
-            self.card_mine(&s(e, "submitted_by")),
+            if e["state"] == "rejected" { CardVariant::Rejected } else { self.card_mine(&s(e, "submitted_by")) },
             self.showroom_cut(&lid),
             |app, ui| {
-                if let Some(show) = app.release_button(ui, e) {
-                    app.open_release_history(&show);
-                }
                 let pages = showroom_card_pages(e);
                 // The merged tags (user ruling 2026-12-06
                 // 23:08): 页数 and 缺译 ride the tag set;
@@ -678,10 +704,9 @@ impl App {
                 // caller's own, after the four.
                 let tags = CardTags {
                     pages: pages.filter(|n| *n > 0),
-                    missing: cover_fb && !cover.is_empty(),
-                    ..Default::default()
+                    ..CardTags::for_showroom(e, &app.pref_lang())
                 };
-                card_tag_row(ui, &tags, |ui| {
+                if card_tag_row_with_link(ui, &tags, &s(e, "release_number"), |ui| {
                     app.missing_chip(ui, &lid, true);
                     src_zone_chip(ui, e);
                     // Bottom-to-top review chip (ruling
@@ -726,7 +751,9 @@ impl App {
                                 .color(palette_color(TEXT_WEAK)),
                         );
                     }
-                });
+                }) {
+                    app.open_release_history(&lid);
+                }
             },
         );
         // While this card belongs to an armed deck drag it

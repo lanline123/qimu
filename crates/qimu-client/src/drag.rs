@@ -2424,7 +2424,7 @@ impl App {
         let inner_right = rect.right() - 12.0;
         if title_y + 16.0 <= rect.bottom() && inner_right > inner_left {
             let color = faded(palette_color(TEXT_MAIN), opacity);
-            let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
+            let font = egui::FontId::new(CARD_TITLE_SIZE, egui::FontFamily::Proportional);
             let g = painter.layout_no_wrap(face.title.clone(), font, color);
             painter
                 .with_clip_rect(painter.clip_rect().intersect(egui::Rect::from_min_max(
@@ -2440,69 +2440,30 @@ impl App {
         // stopping at the card edge rather than painting
         // a cut pill.
         let tags_y = title_y + 22.0;
-        if tags_y + 20.0 <= rect.bottom() - 4.0 {
+        if tags_y + CARD_CHIP_HEIGHT <= rect.bottom() - 4.0 {
             let gray = (palette_color(CHIP_GRAY_FG), palette_color(CHIP_GRAY_BG));
             let mut pills: Vec<(String, egui::Color32, egui::Color32)> = Vec::new();
-            let t = &face.tags;
-            if t.draft && t.show_draft {
-                pills.push((
-                    tr("草稿").to_string(),
-                    palette_color(CHIP_ORANGE_FG),
-                    palette_color(CHIP_ORANGE_BG),
-                ));
-            }
-            if !t.lang_pages.is_empty() {
-                for (lang, count) in &t.lang_pages {
-                    pills.push((lang_display_name(lang), gray.0, gray.1));
-                    if t.show_pages {
-                        if let Some(n) = count {
-                            pills.push((
-                                craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]),
-                                gray.0,
-                                gray.1,
-                            ));
-                        }
-                    }
-                }
-            } else {
-                if !t.language.is_empty() {
-                    pills.push((lang_display_name(&t.language), gray.0, gray.1));
-                }
-                if t.show_pages {
-                    if let Some(n) = t.pages {
-                        if n > 0 {
-                            pills.push((
-                                craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]),
-                                gray.0,
-                                gray.1,
-                            ));
-                        }
-                    }
-                }
-            }
-            if t.missing {
-                pills.push((tr("备用语言").to_string(), gray.0, gray.1));
-            }
+            face.tags.visit(|label, fg, bg| pills.push((label, fg, bg)));
             for tag in &face.extra_tags {
                 pills.push((tag.clone(), gray.0, gray.1));
             }
-            let font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
+            let font = egui::FontId::new(CARD_CHIP_FONT, egui::FontFamily::Proportional);
             let mut x = inner_left;
             for (tag, fg0, bg0) in &pills {
                 let fg = faded(*fg0, opacity);
                 let g = painter.layout_no_wrap(tag.clone(), font.clone(), fg);
-                let w = g.size().x + 14.0;
+                let w = g.size().x + 2.0 * CARD_CHIP_PAD;
                 if x + w > inner_right {
                     break;
                 }
-                let pill = egui::Rect::from_min_size(egui::pos2(x, tags_y), egui::vec2(w, 20.0));
-                painter.rect_filled(pill, 4.0, faded(*bg0, opacity));
+                let pill = egui::Rect::from_min_size(egui::pos2(x, tags_y), egui::vec2(w, CARD_CHIP_HEIGHT));
+                painter.rect_filled(pill, CARD_CHIP_RADIUS, faded(*bg0, opacity));
                 painter.galley(
-                    egui::pos2(pill.min.x + 7.0, pill.center().y - g.size().y / 2.0),
+                    egui::pos2(pill.min.x + CARD_CHIP_PAD, pill.center().y - g.size().y / 2.0),
                     g,
                     fg,
                 );
-                x += w + 8.0;
+                x += w + CARD_TAG_GAP;
             }
         }
         // Border last, over the cover's flush edges: the

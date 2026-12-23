@@ -51,7 +51,7 @@ impl App {
         if number.is_empty() {
             return None;
         }
-        if ui.link(&number).on_hover_text(tr("历史版本")).clicked() {
+        if version_chip(ui, &number, true) {
             let id = s(item, "id");
             return Some(id.split('@').next().unwrap_or_default().to_owned());
         }
@@ -180,20 +180,19 @@ impl App {
                     } else {
                         &title
                     };
-                    let (cover, fallback) =
+                    let (cover, _) =
                         crate::showroom_walls::local_row_cover(row, &lang).unwrap_or_default();
                     let marked = page.selected.as_ref() == Some(&id);
                     let tags = CardTags {
                         pages: showroom_card_pages(row).filter(|n| *n > 0),
-                        missing: fallback,
-                        ..Default::default()
+                        version: number,
+                        ..CardTags::for_showroom(row, &lang)
                     };
                     let rect = app.showroom_card(
                         ui, width, caption, &cover, &id, None, marked,
                         app.card_mine(&s(row, "submitted_by")), false,
                         |_, ui| {
                             card_tag_row(ui, &tags, |ui| {
-                                badge(ui, &number, BadgeTone::Info);
                                 if row["latest"] == true {
                                     badge(ui, tr("最新"), BadgeTone::Ok);
                                 }

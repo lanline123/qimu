@@ -361,6 +361,7 @@ impl App {
         // presentation layer at the NEW preference,
         // the same call refresh_local makes.
         self.reread_local_showroom();
+        self.reload_release_browser();
         self.refresh_showroom_live();
     }
 

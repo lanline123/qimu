@@ -1451,10 +1451,7 @@ impl App {
                                                         .as_ref()
                                                         .map(|d| d.seat.size.y)
                                                         .unwrap_or(
-                                                            (side_width - 2.0)
-                                                                * 9.0
-                                                                / 16.0
-                                                                + CARD_BODY_H,
+                                                            card_height(side_width - 2.0),
                                                         );
                                                     let rect =
                                                         dragfloat_placeholder_slot(
@@ -1522,7 +1519,6 @@ impl App {
                                                     ui,
                                                     StdCard {
                                                         width: side_width - 2.0,
-                                                        min_height: 0.0,
                                                         title: &card_title,
                                                         cover: &target_id,
                                                         cover_page: slot,

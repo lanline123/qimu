@@ -468,7 +468,7 @@ enum ConfirmAction {
 #[derive(Clone, Default)]
 struct IndexCover {
     vid: String,
-    fell_back: bool,
+    fallback_language: String,
 }
 
 /// Events from the AI-translation worker thread: progress ticks

@@ -21,6 +21,7 @@ pub(super) struct CanonicalCardData {
     pub(super) resolved_version_id: String,
     pub(super) page_count: usize,
     pub(super) missing_translation: bool,
+    pub(super) landed_language: String,
     pub(super) is_latest: bool,
     /// The entry module's formal versions as (id, number),
     /// newest first — the version quick strip's feed (line

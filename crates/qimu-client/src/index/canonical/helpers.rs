@@ -757,12 +757,7 @@ pub(in crate::index) fn canonical_pick_default(
 /// the language or no version carries it at all, the card wears
 /// the same single mark.
 pub(in crate::index) fn canonical_missing_translation(resolved: &Value, presentation_language: &str) -> bool {
-    let want = presentation_language.trim().to_ascii_lowercase();
-    if want.is_empty() {
-        return false;
-    }
-    let landed = s(resolved, "language").trim().to_ascii_lowercase();
-    !landed.is_empty() && landed != want
+    crate::cards::language_falls_back(&s(resolved, "language"), presentation_language)
 }
 
 /// Pair stored entries with their resolved counterparts by

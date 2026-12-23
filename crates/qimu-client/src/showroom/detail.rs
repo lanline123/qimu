@@ -372,7 +372,7 @@ impl App {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_max_width(wall_w);
-                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
                 let mut open = false;
                 // Thumbnails wall + the N4 page drag: card
                 // rects are collected while rendering, then
@@ -388,7 +388,7 @@ impl App {
                 // wall fits fewer, larger thumbnails per row.
                 // The drag ghost uses the wall's computed width
                 // and follows automatically.
-                let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
+                let (columns, width) = card_grid(wall_w);
                 // An empty deck still seats seam 0 (user
                 // ruling 2026-12-15): a strip where the
                 // first card would stand.
@@ -596,13 +596,14 @@ impl App {
                                     || pages[index - 1].version_id != page.version_id;
                                 if missing.is_some() || seg_head {
                                     ui.horizontal_wrapped(|ui| {
-                                        if let Some(scattered) = missing {
-                                            chip(
-                                                ui,
-                                                if scattered { "对偶散居" } else { "缺译" },
-                                                CHIP_ORANGE_FG,
-                                                CHIP_ORANGE_BG,
-                                            );
+                                        match missing {
+                                            Some(true) => badge(ui, tr("对偶散居"), BadgeTone::Warn),
+                                            Some(false) => card_tags(ui, &CardTags {
+                                                language: page.lang.clone(),
+                                                missing: true,
+                                                ..Default::default()
+                                            }),
+                                            None => {}
                                         }
                                         if seg_head {
                                             self.paint_review_chip_for(

@@ -1202,8 +1202,8 @@ impl App {
                             let label = tr(name);
                             group_header(ui, &label, None, 0, |_| {});
                             let prev_spacing = ui.spacing().item_spacing;
-                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                            let (columns, card_w) = showroom_columns_for_width(wall_w, 280.0);
+                            ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
+                            let (columns, card_w) = card_grid(wall_w);
                             for row in positions.chunks(columns) {
                                 ui.horizontal_top(|ui| {
                                     for &position in row {
@@ -1212,7 +1212,6 @@ impl App {
                                             ui,
                                             StdCard {
                                                 width: card_w,
-                                                min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
                                                 title: &hit.title,
                                                 cover: &hit.cover_version_id,
                                                 cover_page: 0,

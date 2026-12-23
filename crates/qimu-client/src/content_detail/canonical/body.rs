@@ -2,6 +2,30 @@
 
 use super::*;
 
+fn version_card_tags(version: &CanonicalVersion, requested: &str) -> CardTags {
+    let mut groups: Vec<_> = version.languages.iter().map(|group| {
+        let code = card_lang_code(&group.language);
+        let count = version.page_counts.iter().find(|(lang, _)| card_lang_code(lang) == code)
+            .map(|(_, n)| *n as i64);
+        (code, count)
+    }).collect();
+    groups.sort_by(|a,b| a.0.cmp(&b.0));
+    let want = card_lang_code(requested);
+    // Unknown counts during loading are not evidence of an empty translation.
+    let empty = !groups.is_empty() && groups.iter().all(|(_, n)| *n == Some(0));
+    let missing = !empty && !want.is_empty() && !groups.is_empty()
+        && !groups.iter().any(|(code,n)| code == &want && *n != Some(0));
+    CardTags {
+        version: if version.is_formal() { version.label() } else { String::new() },
+        draft: !version.is_formal(),
+        lang_pages: groups,
+        show_pages: false,
+        missing,
+        empty,
+        ..Default::default()
+    }
+}
+
 impl App {
     pub(crate) fn unit_canonical_body(
         &mut self,
@@ -217,7 +241,7 @@ impl App {
                 .map(|lang| lang_display_name(lang))
                 .collect();
             let version_id = version.id.clone();
-            let (_, page_cell_w) = showroom_columns_for_width(wall_w, 280.0);
+            let (_, page_cell_w) = card_grid(wall_w);
             // The placeholder order (drag-float batch, user
             // ruling 2026-12-21): while a page drag stands
             // armed, the dragged references leave the wall
@@ -280,7 +304,7 @@ impl App {
                             ui,
                             egui::vec2(
                                 page_cell_w,
-                                page_cell_w * 9.0 / 16.0 + CARD_BODY_H,
+                                card_height(page_cell_w),
                             ),
                         );
                         let at = page_dragged
@@ -352,8 +376,6 @@ impl App {
                         ui,
                         StdCard {
                             width: page_cell_w,
-                            min_height: page_cell_w * 9.0 / 16.0
-                                + CARD_BODY_H,
                             title: &title,
                             cover: &version_id,
                             cover_page: slot,
@@ -1138,7 +1160,7 @@ impl App {
                 }
             }
         }
-        let (_, version_cell_w) = showroom_columns_for_width(wall_w, 280.0);
+        let (_, version_cell_w) = card_grid(wall_w);
         // The placeholder order (drag-float batch): while
         // a version drag stands armed on a seam seat, the
         // dragged card leaves the wall and a placeholder
@@ -1217,7 +1239,7 @@ impl App {
                             ui,
                             egui::vec2(
                                 version_cell_w,
-                                version_cell_w * 9.0 / 16.0 + CARD_BODY_H,
+                                card_height(version_cell_w),
                             ),
                         ),
                     );
@@ -1227,13 +1249,12 @@ impl App {
                 // The card's fields, extracted before any
                 // cu mutation in this iteration (perf P2
                 // index loop).
-                let (vid, is_draft, title, number_label, review_mark) = {
+                let (vid, is_draft, title, review_mark) = {
                     let v = &cu.versions[idx];
                     (
                         v.id.clone(),
                         !v.is_formal(),
                         v.display_name(),
-                        v.label(),
                         v.review_mark.clone(),
                     )
                 };
@@ -1254,33 +1275,7 @@ impl App {
                 // presents. The tag row in the card body
                 // carries them; the per-language overview
                 // text line gives way to it.
-                let version_tags = {
-                    let version = &cu.versions[idx];
-                    let mut version_tags = CardTags {
-                        draft: is_draft,
-                        missing: !presented_lang.is_empty()
-                            && !version.languages.iter().any(|l| l.language == presented_lang),
-                        // User ruling 2026-12-11: the #31
-                        // version cards show no page count —
-                        // a new exception beside the #30
-                        // module wall's, on the component's
-                        // own 页数 switch. The language
-                        // chips, 草稿 and 缺译 ride as usual.
-                        show_pages: false,
-                        ..Default::default()
-                    };
-                    let mut groups: Vec<&CanonicalLanguage> = version.languages.iter().collect();
-                    groups.sort_by(|a, b| a.language.cmp(&b.language));
-                    for l in groups {
-                        let count = version
-                            .page_counts
-                            .iter()
-                            .find(|(lang, _)| lang == &l.language)
-                            .map(|(_, count)| *count as i64);
-                        version_tags.lang_pages.push((l.language.clone(), count));
-                    }
-                    version_tags
-                };
+                let version_tags = version_card_tags(&cu.versions[idx], &presented_lang);
                 // This version's place in the §4.5
                 // clipboard selection (mark order is
                 // payload order, §7.1): the card face
@@ -1318,8 +1313,6 @@ impl App {
                     ui,
                     StdCard {
                         width: version_cell_w,
-                        min_height: version_cell_w * 9.0 / 16.0
-                            + CARD_BODY_H,
                         title: &title,
                         cover: &vid,
                         cover_page: 0,
@@ -1338,55 +1331,7 @@ impl App {
                             .is_cut(crate::page_ref_state::ClipPayloadKind::Versions, &vid),
                     },
                     |app, ui| {
-                        // The tag row (line YA, user rulings
-                        // 2026-12-07 10:01/10:02; the button's
-                        // semantics completed by line YC,
-                        // ruling 2026-12-07 12:37). The
-                        // version number leads the row as a
-                        // status tag: accent-filled while
-                        // this version is the in-use one,
-                        // the standing grey chip colours
-                        // otherwise. The facts tags follow,
-                        // and the row's right end carries
-                        // the use button — 在用 on the
-                        // in-use version, 使用 on the rest —
-                        // the button the operation seat, the
-                        // number's colour the state echo,
-                        // both reading the same in-use state
-                        // (`canonical_in_use_version`). That
-                        // state is dual-mode since line YC:
-                        // pinned by this very button （使用
-                        // on a formal version writes the pin
-                        // through PinInUse, and the face's
-                        // selection follows it), or derived
-                        // in the automatic mode the section
-                        // header's 保持最新 button restores.
-                        // A draft's 使用 stands greyed with
-                        // its reason — drafts can never be
-                        // pinned (pin purity), and core
-                        // refuses the write as well. The
-                        // 在用 button keeps the standing
-                        // activation seat, SelectVersion, so
-                        // the thumbnails section above
-                        // follows the pick, as it follows
-                        // every version pick (line VB).
-                        ui.horizontal_wrapped(|ui| {
-                            // The number's chip (line YA):
-                            // the version number leads the
-                            // tag row even though the card's
-                            // first line is now the name
-                            // (user ruling 2026-12-11).
-                            if is_in_use {
-                                chip(ui, &number_label, egui::Color32::WHITE, ACCENT);
-                            } else {
-                                chip(
-                                    ui,
-                                    &number_label,
-                                    palette_color(CHIP_GRAY_FG),
-                                    CHIP_GRAY_BG,
-                                );
-                            }
-                            card_tags(ui, &version_tags);
+                        card_tag_row(ui, &version_tags, |ui| {
                             // The review chip stands IN
                             // the tag row with the rest
                             // (user ruling 2026-12-12),
@@ -1448,19 +1393,6 @@ impl App {
                         });
                     },
                 );
-                if is_draft {
-                    dashed_card_border(
-                        ui.painter(),
-                        resp.response.rect,
-                        CARD_RADIUS as f32,
-                        if highlight_version {
-                            ACCENT
-                        } else {
-                            palette_color(CHIP_ORANGE_FG)
-                        },
-                        CARD_STROKE_W,
-                    );
-                }
                 // The rect this frame leaves behind for
                 // the next frame's gesture read (line YA).
                 cu.version_card_rects
@@ -2175,31 +2107,7 @@ impl App {
                         .versions
                         .iter()
                         .find(|v| v.id == drag.id)
-                        .map(|version| {
-                            let mut tags = CardTags {
-                                draft: !version.is_formal(),
-                                missing: !presented_lang.is_empty()
-                                    && !version
-                                        .languages
-                                        .iter()
-                                        .any(|l| l.language == presented_lang),
-                                show_pages: false,
-                                ..Default::default()
-                            };
-                            let mut groups: Vec<&CanonicalLanguage> =
-                                version.languages.iter().collect();
-                            groups.sort_by(|a, b| a.language.cmp(&b.language));
-                            for l in groups {
-                                let count = version
-                                    .page_counts
-                                    .iter()
-                                    .find(|(lang, _)| lang == &l.language)
-                                    .map(|(_, count)| *count as i64);
-                                tags.lang_pages
-                                    .push((l.language.clone(), count));
-                            }
-                            tags
-                        })
+                        .map(|version| version_card_tags(version, &presented_lang))
                         .unwrap_or_default();
                     let face = drag_float_face(
                         drag.seat.title.clone(),
@@ -2967,4 +2875,24 @@ impl App {
         // numbers.
         wall_perf_log("#31", total_cards, rendered_cards, perf_started);
     }
+}
+
+#[test]
+fn empty_language_group_is_not_a_translation() {
+    let mut version = canonical_version_from(&json!({"kind":"formal","number":"1.0.0"}));
+    version.languages = ["zh", "en"].into_iter().map(|language| CanonicalLanguage {
+        language: language.into(), page_group_id: language.into(),
+    }).collect();
+    version.page_counts = vec![("zh".into(), 2), ("en".into(), 0)];
+    let tags = version_card_tags(&version, "英文");
+    assert!(tags.missing);
+    let mut labels = Vec::new();
+    tags.visit(|text, _, _| labels.push(text));
+    assert_eq!(labels, ["v1.0.0".to_owned(), lang_display_name("zh"), tr("缺译").to_owned()]);
+    assert!(!version_card_tags(&version, "中文").missing);
+    version.page_counts[0].1 = 0;
+    let empty = version_card_tags(&version, "en");
+    assert!(empty.empty && !empty.missing);
+    version.page_counts.clear();
+    assert!(!version_card_tags(&version, "en").missing);
 }

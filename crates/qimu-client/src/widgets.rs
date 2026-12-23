@@ -350,20 +350,20 @@ pub(super) fn empty_placeholder_card(
     import_label: Option<&str>,
 ) -> (egui::Rect, bool, bool) {
     let prior_spacing = ui.spacing().item_spacing;
-    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-    let (_, placeholder_width) = showroom_columns_for_width(wall_w, 280.0);
+    ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
+    let (_, placeholder_width) = card_grid(wall_w);
     ui.spacing_mut().item_spacing = prior_spacing;
-    let placeholder_height = placeholder_width * 9.0 / 16.0 + CARD_BODY_H;
+    let placeholder_height = card_height(placeholder_width);
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(placeholder_width, placeholder_height),
         egui::Sense::hover(),
     );
-    ui.painter().rect_filled(rect, 6.0, palette_color(CARD_BG));
+    ui.painter().rect_filled(rect, CARD_RADIUS as f32, palette_color(CARD_BG));
     ui.painter().rect_stroke(
         rect,
-        6.0,
-        egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
-        egui::StrokeKind::Middle,
+        CARD_RADIUS as f32,
+        egui::Stroke::new(CARD_STROKE_W, palette_color(CARD_BORDER)),
+        egui::StrokeKind::Inside,
     );
     let mut want_new = false;
     let mut want_import = false;
@@ -502,10 +502,10 @@ pub(super) fn short_label(
 /// area and counts from that width wraps adaptively no
 /// matter what the content did last frame.
 pub(super) fn showroom_columns_for_width(available: f32, minimum_width: f32) -> (usize, f32) {
-    let columns = ((available + 12.0) / (minimum_width + 12.0))
+    let columns = ((available + CARD_GAP) / (minimum_width + CARD_GAP))
         .floor()
         .max(1.0) as usize;
-    let width = ((available + 12.0) / columns as f32 - 12.0).floor();
+    let width = ((available + CARD_GAP) / columns as f32 - CARD_GAP).floor();
     (columns, width.max(1.0))
 }
 

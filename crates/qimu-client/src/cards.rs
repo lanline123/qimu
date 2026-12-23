@@ -54,12 +54,7 @@ pub(super) fn card_frame() -> egui::Frame {
         .fill(palette_color(CARD_BG))
         .stroke(egui::Stroke::new(CARD_STROKE_W, palette_color(CARD_BORDER)))
         .corner_radius(egui::CornerRadius::same(CARD_RADIUS))
-        .inner_margin(egui::Margin {
-            left: 12,
-            right: 12,
-            top: 11,
-            bottom: 12,
-        })
+        .inner_margin(CARD_PADDING)
         .shadow(egui::epaint::Shadow {
             offset: [0, 0],
             blur: 0,
@@ -185,35 +180,34 @@ pub(super) fn paint_cut_state(ui: &egui::Ui, rect: egui::Rect, radius: f32, sele
 /// Painted manually with an exact-size allocation: a Frame here inherits
 /// whatever layout surrounds it and stretches/wraps unpredictably.
 pub(super) fn chip(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) {
-    chip_h(ui, text, fg, bg, 20.0)
+    chip_with_sense(ui, text, fg, bg, egui::Sense::hover());
 }
 
-/// The chip at a caller-chosen height: the generic chip's own
-/// construction (11px text, 2px/7px padding, 4px radius) with
-/// only the box height varying. The #31 cards' tag family
-/// stands at this same height — VH_TAG_H has been the plain
-/// chip's 20 since the 2026-12-03 tag-style alignment (it
-/// was 24 under the superseded 2026-12-01 ruling).
-pub(super) fn chip_h(
+/// Interactive chips share the same geometry as the other card tags.
+pub(super) fn chip_with_sense(
     ui: &mut egui::Ui,
     text: &str,
     fg: egui::Color32,
     bg: egui::Color32,
-    height: f32,
-) {
+    sense: egui::Sense,
+) -> egui::Response {
     // Badge geometry (prototype .badge, final cascade): 11px text,
     // 2px/7px padding, 4px radius (tightening layer).
-    let font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
+    let font = egui::FontId::new(CARD_CHIP_FONT, egui::FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let size = egui::vec2(galley.size().x + 14.0, height);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let size = egui::vec2(galley.size().x + 2.0 * CARD_CHIP_PAD, CARD_CHIP_HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     let painter = ui.painter();
-    painter.rect_filled(rect, 4.0, palette_color(bg));
+    painter.rect_filled(rect, CARD_CHIP_RADIUS, palette_color(bg));
+    if sense.senses_click() && response.hovered() {
+        painter.rect_stroke(rect, CARD_CHIP_RADIUS, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+    }
     painter.galley(
-        egui::pos2(rect.min.x + 7.0, rect.center().y - galley.size().y / 2.0),
+        egui::pos2(rect.min.x + CARD_CHIP_PAD, rect.center().y - galley.size().y / 2.0),
         galley,
         fg,
     );
+    response
 }
 
 /// The standard card's four merged tags (user ruling
@@ -230,6 +224,8 @@ pub(super) fn chip_h(
 /// its 语言 and 缺译 tags ride as usual).
 #[derive(Clone)]
 pub(super) struct CardTags {
+    pub version: String,
+    pub empty: bool,
     /// 草稿: the version the card presents is a draft (on
     /// the #30 wall: the cover stands on the draft cover,
     /// or the module holds drafts with no formal at all).
@@ -257,8 +253,7 @@ pub(super) struct CardTags {
     /// for that group: the language chip then stands
     /// alone, as the old overview printed the code alone.
     pub lang_pages: Vec<(String, Option<i64>)>,
-    /// 缺译: the presentation fell back from the
-    /// requested language (the one shared fallback mark).
+    /// Render a separate 缺译 chip after the actual language(s).
     pub missing: bool,
     /// Component switch for the 草稿 tag (default on;
     /// the #30 wall turns it off).
@@ -271,6 +266,8 @@ pub(super) struct CardTags {
 impl Default for CardTags {
     fn default() -> Self {
         CardTags {
+            version: String::new(),
+            empty: false,
             draft: false,
             language: String::new(),
             pages: None,
@@ -282,69 +279,93 @@ impl Default for CardTags {
     }
 }
 
-/// Paint the four merged tags, in the ruling's order
-/// （草稿 → 语言 → 页数 → 缺译）, in the tag row's chip
-/// vocabulary: the state tag 草稿 wears the orange status
-/// pair, the fact tags 语言 / 页数 the neutral gray pair,
-/// and language fallback uses a neutral chip. A card
-/// whose facts are many-language (line VF: the #31
-/// version cards) fills `lang_pages` instead of the
-/// single pair: the pairs then ride the same two seats,
-/// pair by pair, in the caller's stable language order —
-/// the order and the vocabulary do not change.
+/// Use the same normalized language identity for covers and every entry.
+pub(super) fn card_lang_code(raw: &str) -> String {
+    lang_code_of(raw).trim().to_ascii_lowercase().replace('_', "-")
+}
+
+pub(super) fn language_falls_back(actual: &str, requested: &str) -> bool {
+    !actual.trim().is_empty() && !requested.trim().is_empty()
+        && card_lang_code(actual) != card_lang_code(requested)
+}
+
+/// Check the entire composition, including entries after a matching cover.
+pub(super) fn fallback_languages(entries: &[Value], requested: &str) -> Vec<String> {
+    let want = card_lang_code(requested);
+    let mut languages = Vec::new();
+    if !want.is_empty() {
+        for entry in entries {
+            let Some(raw) = entry["language"].as_str() else { continue };
+            let code = card_lang_code(raw);
+            if !code.is_empty() && code != want && !languages.contains(&code) {
+                languages.push(code);
+            }
+        }
+    }
+    languages
+}
+
+pub(super) fn version_chip(ui: &mut egui::Ui, label: &str, clickable: bool) -> bool {
+    let label = label.trim();
+    if label.is_empty() { return false; }
+    let response = chip_with_sense(ui, label, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG,
+        if clickable { egui::Sense::click() } else { egui::Sense::hover() });
+    clickable && response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tr("历史版本")).clicked()
+}
+
+impl CardTags {
+    pub(super) fn for_showroom(row: &Value, requested: &str) -> Self {
+        let entries = row["canon_entries"].as_array().map(Vec::as_slice).unwrap_or_default();
+        Self::for_entries(entries, requested)
+    }
+
+    pub(super) fn for_entries(entries: &[Value], requested: &str) -> Self {
+        Self::from_fallbacks(fallback_languages(entries, requested))
+    }
+
+    pub(super) fn from_fallbacks(languages: Vec<String>) -> Self {
+        Self {
+            missing: !languages.is_empty(),
+            lang_pages: languages.into_iter().map(|lang| (lang, None)).collect(),
+            ..Self::default()
+        }
+    }
+
+    // The standing card and the drag preview consume this same ordered list.
+    pub(super) fn visit(&self, mut draw: impl FnMut(String, egui::Color32, egui::Color32)) {
+        let neutral = palette_color(CHIP_GRAY_FG);
+        let warning = palette_color(CHIP_ORANGE_FG);
+        if !self.version.trim().is_empty() {
+            draw(self.version.clone(), neutral, CHIP_GRAY_BG);
+        }
+        if self.draft && self.show_draft {
+            draw(tr("草稿").into(), warning, CHIP_ORANGE_BG);
+        }
+        let page_label = |n: i64| craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]);
+        for (lang, count) in &self.lang_pages {
+            if lang.is_empty() || *count == Some(0) { continue; }
+            draw(lang_display_name(lang), neutral, CHIP_GRAY_BG);
+            if let Some(n) = count.filter(|n| self.show_pages && *n > 0) {
+                draw(page_label(n), neutral, CHIP_GRAY_BG);
+            }
+        }
+        if self.lang_pages.is_empty() && !self.language.is_empty() && !self.empty {
+            draw(lang_display_name(&self.language), neutral, CHIP_GRAY_BG);
+        }
+        if self.empty {
+            draw(tr("暂无页面").into(), neutral, CHIP_GRAY_BG);
+        } else if self.missing {
+            draw(tr("缺译").into(), warning, CHIP_ORANGE_BG);
+        }
+        if let Some(n) = self.pages.filter(|n| self.show_pages && *n > 0) {
+            draw(page_label(n), neutral, CHIP_GRAY_BG);
+        }
+    }
+}
+
 pub(super) fn card_tags(ui: &mut egui::Ui, tags: &CardTags) {
-    if tags.draft && tags.show_draft {
-        chip(
-            ui,
-            tr("草稿"),
-            palette_color(CHIP_ORANGE_FG),
-            CHIP_ORANGE_BG,
-        );
-    }
-    if !tags.lang_pages.is_empty() {
-        for (lang, count) in &tags.lang_pages {
-            chip(
-                ui,
-                &lang_display_name(lang),
-                palette_color(CHIP_GRAY_FG),
-                CHIP_GRAY_BG,
-            );
-            if tags.show_pages {
-                if let Some(n) = count {
-                    chip(
-                        ui,
-                        &craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]),
-                        palette_color(CHIP_GRAY_FG),
-                        CHIP_GRAY_BG,
-                    );
-                }
-            }
-        }
-    } else {
-        if !tags.language.is_empty() {
-            chip(
-                ui,
-                &lang_display_name(&tags.language),
-                palette_color(CHIP_GRAY_FG),
-                CHIP_GRAY_BG,
-            );
-        }
-        if tags.show_pages {
-            if let Some(n) = tags.pages {
-                if n > 0 {
-                    chip(
-                        ui,
-                        &craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]),
-                        palette_color(CHIP_GRAY_FG),
-                        CHIP_GRAY_BG,
-                    );
-                }
-            }
-        }
-    }
-    if tags.missing {
-        chip(ui, tr("备用语言"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
-    }
+    tags.visit(|text, fg, bg| chip(ui, &text, fg, bg));
 }
 
 /// The tag row of the unified picture card (user ruling
@@ -356,10 +377,24 @@ pub(super) fn card_tags(ui: &mut egui::Ui, tags: &CardTags) {
 /// follow, in the one shared construction — no wall
 /// improvises its own bottom row any more.
 pub(super) fn card_tag_row(ui: &mut egui::Ui, tags: &CardTags, add: impl FnOnce(&mut egui::Ui)) {
+    card_tag_row_with_link(ui, tags, "", add);
+}
+
+/// A version link occupies the same leading slot as a static version tag.
+/// Returning the click keeps navigation outside the shared paint code.
+pub(super) fn card_tag_row_with_link(
+    ui: &mut egui::Ui,
+    tags: &CardTags,
+    link: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) -> bool {
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(CARD_TAG_GAP, 5.0);
+        let clicked = version_chip(ui, link, true);
         card_tags(ui, tags);
         add(ui);
-    });
+        clicked
+    }).inner
 }
 
 /// The 全部 wall's source marker (user ruling 2026-11-30):
@@ -408,13 +443,7 @@ pub(super) enum CardVariant {
     Normal,
     Mine,
     Rejected,
-    /// A draft's card (line VB, the #31 version wall):
-    /// the frame stroke stands transparent at the same
-    /// width — identical geometry — and the caller
-    /// paints the dashed amber border over the card
-    /// rect afterwards (dashed_card_border), the
-    /// prototype's draft form that egui's solid frame
-    /// strokes cannot draw.
+    /// Drafts keep the same geometry. StdCard paints their dashed outline last.
     Draft,
 }
 
@@ -434,11 +463,11 @@ pub(super) fn standard_card_v<R>(
         frame = frame.inner_margin(0);
     }
     if selected {
-        frame = frame.stroke(egui::Stroke::new(1.5, ACCENT));
+        frame = frame.stroke(egui::Stroke::new(CARD_STROKE_W, ACCENT));
     } else if variant == CardVariant::Rejected {
-        frame = frame.stroke(egui::Stroke::new(1.5, palette_color(ROSE)));
+        frame = frame.stroke(egui::Stroke::new(CARD_STROKE_W, palette_color(ROSE)));
     } else if let Some(color) = scope {
-        frame = frame.stroke(egui::Stroke::new(1.5, color));
+        frame = frame.stroke(egui::Stroke::new(CARD_STROKE_W, color));
     }
     if variant == CardVariant::Draft {
         // Over the selected stroke too: a selected draft
@@ -468,13 +497,30 @@ pub(super) fn std_list_card(
 /// body — title line, tag row, and the frame's padding. The
 /// index overview's long-standing value; the content wall's
 /// larger allowance and the showroom's zero both converge here.
-pub(super) const CARD_BODY_H: f32 = 74.0;
+const CARD_BODY_H: f32 = 74.0;
+pub(super) const CARD_GAP: f32 = 12.0;
+pub(super) const CARD_MIN_WIDTH: f32 = 280.0;
+pub(super) const CARD_CHIP_HEIGHT: f32 = 20.0;
+pub(super) const CARD_TAG_GAP: f32 = 8.0;
+pub(super) const CARD_CHIP_FONT: f32 = 11.0;
+pub(super) const CARD_CHIP_PAD: f32 = 7.0;
+pub(super) const CARD_CHIP_RADIUS: f32 = 4.0;
+pub(super) const CARD_TITLE_SIZE: f32 = 13.0;
+const CARD_PADDING: egui::Margin = egui::Margin { left: 12, right: 12, top: 11, bottom: 12 };
+
+pub(super) fn card_height(width: f32) -> f32 {
+    let inset = 2.0 * CARD_STROKE_W;
+    (width - inset).max(1.0) * 9.0 / 16.0 + CARD_BODY_H + inset
+}
+
+pub(super) fn card_grid(available: f32) -> (usize, f32) {
+    showroom_columns_for_width(available, CARD_MIN_WIDTH)
+}
 
 /// 标准卡的规格（用户 2026-11-30 定名「标准卡」，代码名
 /// std_card）：以索引总览（20）卡为基准的全站共用墙卡。
 pub(super) struct StdCard<'a> {
     pub(super) width: f32,
-    pub(super) min_height: f32,
     pub(super) title: &'a str,
     pub(super) cover: &'a str,
     /// Which page of the cover version the cover slot
@@ -882,6 +928,7 @@ impl App {
         card: StdCard<'_>,
         body: impl FnOnce(&mut Self, &mut egui::Ui),
     ) -> egui::InnerResponse<egui::Rect> {
+        let draft = card.variant == CardVariant::Draft;
         let cut = card.cut;
         let selected = card.selected;
         // StdCard::width is the card's OUTER width (user
@@ -902,7 +949,7 @@ impl App {
         let content_w = (card.width - 2.0 * CARD_STROKE_W).max(1.0);
         let resp = standard_card_v(ui, card.selected, card.scope, true, card.variant, |ui| {
             ui.set_width(content_w);
-            ui.set_min_height(card.min_height);
+            ui.set_min_height(card_height(card.width) - 2.0 * CARD_STROKE_W);
             ui.spacing_mut().item_spacing.y = 0.0;
             let cover_rect = ui
                 .allocate_ui(egui::vec2(content_w, content_w * 9.0 / 16.0), |ui| {
@@ -918,29 +965,31 @@ impl App {
                 .response
                 .rect;
             egui::Frame::NONE
-                .inner_margin(egui::Margin {
-                    left: 12,
-                    right: 12,
-                    top: 11,
-                    bottom: 12,
-                })
+                .inner_margin(CARD_PADDING)
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(CARD_TAG_GAP, 5.0);
                     ui.add(
-                        egui::Label::new(egui::RichText::new(card.title).strong().size(13.0))
+                        egui::Label::new(egui::RichText::new(card.title).strong().size(CARD_TITLE_SIZE))
                             .truncate(),
                     );
                     body(self, ui);
                 });
             cover_rect
         });
-        // 剪切态盖在整卡之上（封面＋标题＋标签行一并变
-        // 淡），虚线框随后重画——选中色不被洗色吃掉。
-        // 草稿版本卡的琥珀虚线由调用方在此之后再画
-        // （#31）：草稿＋剪切同在时边框读草稿色、变淡
-        // 读剪切，两信号不互斥。
+        let rect = resp.response.rect;
+        if !selected && !draft && !cut && card.variant == CardVariant::Normal
+            && card.scope.is_none() && ui.rect_contains_pointer(rect)
+        {
+            ui.painter().rect_stroke(rect, CARD_RADIUS as f32,
+                egui::Stroke::new(CARD_STROKE_W, ACCENT.gamma_multiply(0.65)),
+                egui::StrokeKind::Inside);
+        }
         if cut {
-            paint_cut_state(ui, resp.response.rect, CARD_RADIUS as f32, selected);
+            paint_cut_state(ui, rect, CARD_RADIUS as f32, selected);
+        }
+        if draft {
+            dashed_card_border(ui.painter(), rect, CARD_RADIUS as f32,
+                if selected { ACCENT } else { palette_color(CHIP_ORANGE_FG) }, CARD_STROKE_W);
         }
         resp
     }
@@ -1011,7 +1060,7 @@ pub(super) fn paint_focus_ring(ui: &egui::Ui, response: &egui::Response, radius:
         ui.painter().rect_stroke(
             focus_ring_rect(response.rect),
             radius + 2.5,
-            egui::Stroke::new(1.5, ACCENT),
+            egui::Stroke::new(CARD_STROKE_W, ACCENT),
             egui::StrokeKind::Outside,
         );
     }
@@ -1899,4 +1948,57 @@ impl App {
         }
     }
 
+}
+
+#[cfg(test)]
+mod standard_card_tests {
+    use super::*;
+
+    fn labels(tags: &CardTags) -> Vec<String> {
+        let mut result = Vec::new();
+        tags.visit(|text, _, _| result.push(text));
+        result
+    }
+
+    #[test]
+    fn actual_language_and_missing_translation_are_two_tags() {
+        let entries = [json!({"language":"中文"}), json!({"language":"zh"})];
+        let tags = CardTags::for_entries(&entries, "en");
+        assert_eq!(labels(&tags), [lang_display_name("zh"), tr("缺译").to_string()]);
+        assert!(labels(&CardTags::for_entries(&entries, "ZH")).is_empty());
+        assert!(labels(&CardTags::for_entries(&entries, "")).is_empty());
+    }
+
+    #[test]
+    fn later_entries_report_fallback_even_when_the_cover_matches() {
+        let row = json!({"canon_entries":[
+            {"language":"en"}, {"language":"zh"}, {"language":"日语"},
+            {"language":"zh"}, {"language":""}, {}
+        ]});
+        let tags = CardTags::for_showroom(&row, "英语");
+        assert_eq!(labels(&tags), [lang_display_name("zh"), lang_display_name("ja"), tr("缺译").to_owned()]);
+        assert!(!language_falls_back("pt_BR", "PT-br"));
+        assert!(!language_falls_back("", "zh"));
+        assert!(language_falls_back("ja", "zh"));
+    }
+
+    #[test]
+    fn all_card_variants_keep_the_same_frame_dimensions() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut size = None;
+            for variant in [CardVariant::Normal, CardVariant::Mine, CardVariant::Draft, CardVariant::Rejected] {
+                for selected in [false, true] {
+                    let rect = standard_card_v(ui, selected, None, true, variant, |ui| {
+                        ui.set_width(CARD_MIN_WIDTH - CARD_STROKE_W * 2.0);
+                        ui.set_min_height(card_height(CARD_MIN_WIDTH) - CARD_STROKE_W * 2.0);
+                    }).response.rect;
+                    let expected = *size.get_or_insert(rect.size());
+                    assert!((rect.size() - expected).length() < 1.0);
+                    assert!((rect.height() - card_height(CARD_MIN_WIDTH)).abs() < 1.0);
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
 }

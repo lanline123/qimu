@@ -101,7 +101,7 @@ impl App {
             // language, the wall card's cover derivation)
             // are read ahead of the render, like the
             // snapshot wall's rows.
-            let mut cards: Vec<(String, String, String, usize, String, &str)> = Vec::new();
+            let mut cards: Vec<(String, String, String, usize, String, &str, CardTags)> = Vec::new();
             for (commit, tag) in commits {
                 let commit_id = s(commit, "id");
                 let mut path =
@@ -125,6 +125,7 @@ impl App {
                     entries.len(),
                     cover,
                     tag,
+                    CardTags { version: tag.to_owned(), ..CardTags::for_entries(&entries, &lang) },
                 ));
             }
             let body_w = ui.available_width() - 10.0;
@@ -146,157 +147,63 @@ impl App {
                     // minimum, the walls' shared count).
                     ui.set_max_width(body_w);
                     let prev_spacing = ui.spacing().item_spacing;
-                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                    let (columns, card_w) = showroom_columns_for_width(body_w, 280.0);
+                    ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
+                    let (columns, card_w) = card_grid(body_w);
                     for row in cards.chunks(columns) {
                         ui.horizontal_top(|ui| {
-                            for (commit_id, message, time, entry_count, cover, caption) in row {
+                            for (commit_id, message, time, entry_count, cover, caption, tags) in row {
                                 let is_current = graph["published"].as_str() == Some(commit_id.as_str());
                                 let pick_no =
                                     picks.iter().position(|pick| pick == commit_id);
                                 let mut blocked_rects: Vec<egui::Rect> = Vec::new();
-                                let frame_resp = card_frame()
-                                    .inner_margin(egui::Margin {
-                                        left: 10,
-                                        right: 10,
-                                        top: 10,
-                                        bottom: 10,
-                                    })
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w - 20.0);
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                // The prototype's
-                                                // vh-bigver chip.
-                                                if is_current {
-                                                    chip(
-                                                        ui,
-                                                        caption,
-                                                        palette_color(ACCENT_DEEP),
-                                                        CHIP_BLUE_BG,
-                                                    );
-                                                    chip(
-                                                        ui,
-                                                        tr("当前发布版"),
-                                                        palette_color(CHIP_GREEN_FG),
-                                                        CHIP_GREEN_BG,
-                                                    );
-                                                } else {
-                                                    chip(
-                                                        ui,
-                                                        caption,
-                                                        palette_color(CHIP_GRAY_FG),
-                                                        CHIP_GRAY_BG,
-                                                    );
-                                                    chip(
-                                                        ui,
-                                                        tr("历史版本 · 只读"),
-                                                        palette_color(CHIP_GRAY_FG),
-                                                        CHIP_GRAY_BG,
-                                                    );
-                                                }
-                                                let pick_label = match pick_no {
-                                                    Some(no) => format!("已选 {}", no + 1),
-                                                    None => "＋对比".to_string(),
-                                                };
-                                                let pick_resp = ui.small_button(pick_label);
-                                                blocked_rects.push(pick_resp.rect);
-                                                if pick_resp.clicked() {
-                                                    actions.push(
-                                                        CanonicalAction::ToggleComparePick(
-                                                            commit_id.clone(),
-                                                        ),
-                                                    );
-                                                }
-                                            });
-                                            // One big thumbnail:
-                                            // the snapshot's first
-                                            // entry's cover page
-                                            // at the card's full
-                                            // inner width (user
-                                            // ruling 2026-12-12,
-                                            // replacing the
-                                            // prototype's three
-                                            // entry minis). An
-                                            // empty snapshot
-                                            // keeps the same
-                                            // 16:9 seat as a
-                                            // placeholder ground
-                                            // naming itself; a
-                                            // cover not yet
-                                            // rendered paints
-                                            // thumb_response's
-                                            // ground until the
-                                            // texture lands.
-                                            ui.add_space(9.0);
-                                            if cover.is_empty() {
-                                                let w = card_w - 20.0;
-                                                let (rect, _) = ui
-                                                    .allocate_exact_size(
-                                                        egui::vec2(w, w * 9.0 / 16.0),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                let painter = ui.painter();
-                                                painter.rect_filled(
-                                                    rect,
-                                                    6.0,
-                                                    palette_color(HOVER_BG),
-                                                );
-                                                let font = egui::TextStyle::Body
-                                                    .resolve(ui.style());
-                                                let g = painter.layout_no_wrap(
-                                                    "（无条目）".to_string(),
-                                                    font,
-                                                    palette_color(TEXT_WEAK),
-                                                );
-                                                painter.galley(
-                                                    egui::pos2(
-                                                        rect.center().x
-                                                            - g.size().x / 2.0,
-                                                        rect.center().y
-                                                            - g.size().y / 2.0,
-                                                    ),
-                                                    g,
-                                                    palette_color(TEXT_WEAK),
-                                                );
+                                let frame_resp = self.std_card(
+                                    ui,
+                                    StdCard {
+                                        width: card_w,
+                                        title: if message.trim().is_empty() { caption } else { message },
+                                        cover,
+                                        cover_page: 0,
+                                        cover_lang: None,
+                                        cover_presentation: None,
+                                        selected: pick_no.is_some(),
+                                        scope: None,
+                                        variant: CardVariant::Normal,
+                                        cut: false,
+                                    },
+                                    |_, ui| {
+                                        card_tag_row(ui, tags, |ui| {
+                                            if is_current {
+                                                badge(ui, tr("当前发布版"), BadgeTone::Ok);
                                             } else {
-                                                let _ = self.thumb_response(
-                                                    ui,
-                                                    cover,
-                                                    0,
-                                                    card_w - 20.0,
-                                                    false,
-                                                );
+                                                badge(ui, tr("历史版本 · 只读"), BadgeTone::Neutral);
                                             }
-                                            // The prototype's
-                                            // vh-caption block.
-                                            ui.add_space(8.0);
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "提交说明：{message}\n提交时间：{time} · 快照：{entry_count} 条目\n点开看当时整页图墙 →"
-                                                ))
-                                                .size(11.5)
-                                                .color(palette_color(TEXT_WEAK)),
-                                            );
+                                            let label = match pick_no {
+                                                Some(no) => format!("已选 {}", no + 1),
+                                                None => "＋对比".to_string(),
+                                            };
+                                            let compare = ui.small_button(label);
+                                            blocked_rects.push(compare.rect);
+                                            if compare.clicked() {
+                                                actions.push(CanonicalAction::ToggleComparePick(commit_id.clone()));
+                                            }
                                         });
-                                    });
-                                // The whole card opens the
-                                // snapshot, as on the
-                                // prototype's band; a click
-                                // on the pick toggle belongs
-                                // to that seat (the walls'
-                                // blocked-rect discipline).
+                                        std_list_card_meta(ui, |ui| {
+                                            let count = craft_i18n::fmt(tr("{n} 个条目"), &[("n", &entry_count.to_string())]);
+                                            ui.label(title_note_text(format!("{count} · {time}")));
+                                        });
+                                    },
+                                );
                                 let interact_pos = ui.input(|i| i.pointer.interact_pos());
                                 let over_child = interact_pos.is_some_and(|p| {
                                     blocked_rects.iter().any(|rect| rect.contains(p))
                                 });
                                 if !over_child {
-                                    let resp = ui.interact(
-                                        frame_resp.response.rect,
+                                    let signals = std_card_signals(
+                                        ui, frame_resp.response.rect,
                                         ui.id().with(("canon_history_card", commit_id)),
                                         egui::Sense::click(),
                                     );
+                                    let resp = signals.response;
                                     let draft=ui.id().with(("edit-index-tag",commit_id));
                                     resp.context_menu(|ui|{
                                         let mut name=ui.data(|d|d.get_temp::<String>(draft)).unwrap_or_else(||(*caption).to_string());
@@ -313,21 +220,10 @@ impl App {
                                             ui.close();
                                         }
                                     });
-                                    if resp.clicked() {
-                                        actions.push(CanonicalAction::OpenHistory(
-                                            commit_id.clone(),
-                                        ));
-                                    }
-                                    if resp.hovered() {
-                                        ui.painter().rect_stroke(
-                                            frame_resp.response.rect,
-                                            6.0,
-                                            egui::Stroke::new(
-                                                1.0,
-                                                palette_color(ACCENT),
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
+                                    if signals.open {
+                                        actions.push(CanonicalAction::OpenHistory(commit_id.clone()));
+                                    } else if signals.select {
+                                        actions.push(CanonicalAction::ToggleComparePick(commit_id.clone()));
                                     }
                                 }
                             }

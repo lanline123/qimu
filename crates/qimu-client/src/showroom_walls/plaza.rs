@@ -334,7 +334,7 @@ impl App {
         let id = s(item, "id");
         let title = self.obj_name(item, "title", None);
         let cover = self.showroom_cover(&id);
-        let cover_fb = self.showroom_cover_fell_back(&id);
+        let language_tags = CardTags::for_showroom(item, &self.pref_lang());
         let selected = selection_contains(
             &self.showroom.selected_card,
             &self.showroom.multi,
@@ -353,13 +353,9 @@ impl App {
             &id,
             presentation.as_deref(),
             selected,
-            self.card_mine(&s(item, "submitted_by")),
+            if item["state"] == "rejected" { CardVariant::Rejected } else { self.card_mine(&s(item, "submitted_by")) },
             self.showroom_cut(&id),
             |app, ui| {
-                if let Some(show) = app.release_button(ui, item) {
-                    app.open_release_history(&show);
-                }
-                app.missing_chip(ui, &id, true);
                 let intro = s(item, "intro");
                 if !intro.is_empty() {
                     ui.add(
@@ -373,40 +369,18 @@ impl App {
                 // caller's own, after the four.
                 let tags = CardTags {
                     pages,
-                    missing: cover_fb && !cover.is_empty(),
-                    ..Default::default()
+                    ..language_tags
                 };
-                if !app.org_online() && !app.showroom_is_local(&id) {
-                    // Offline with no complete local bundle (T3
-                    // ruling): the tag row carries the status
-                    // instead of the action row — every action
-                    // here would land on an empty deck or a
-                    // failed request. The cover and title stay
-                    // as they are.
-                    card_tag_row(ui, &tags, |ui| {
-                        src_zone_chip(ui, item);
-                        // Review mark on the cover
-                        // version (user ruling
-                        // 2026-12-04 22:38). The wall
-                        // 缺译 mark rides the merged
-                        // tags now (the tags' `missing`
-                        // field).
-                        app.paint_deck_review_chip(ui, item, &cover);
-                        chip(
-                            ui,
-                            tr("离线不可用"),
-                            palette_color(CHIP_ORANGE_FG),
-                            CHIP_ORANGE_BG,
-                        );
-                    });
-                    return;
-                }
-                card_tag_row(ui, &tags, |ui| {
+                if card_tag_row_with_link(ui, &tags, &s(item, "release_number"), |ui| {
+                    app.missing_chip(ui, &id, true);
                     src_zone_chip(ui, item);
-                    // Review mark on the cover version
-                    // (user ruling 2026-12-04 22:38).
                     app.paint_deck_review_chip(ui, item, &cover);
-                });
+                    if !app.org_online() && !app.showroom_is_local(&id) {
+                        badge(ui, tr("离线不可用"), BadgeTone::Warn);
+                    }
+                }) {
+                    app.open_release_history(&id);
+                }
                 // No visible button row (style
                 // convergence, user ruling 2026-12-07
                 // 00:08): the standard card's face is

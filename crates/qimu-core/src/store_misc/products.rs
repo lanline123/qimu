@@ -207,6 +207,7 @@ pub struct ProductMaterialPresentation {
     pub landed_language: String,
     pub page_count: usize,
     pub all_in_language: bool,
+    pub fallback_languages: Vec<String>,
     pub mark_source: Option<String>,
     pub languages: Vec<String>,
     /// For a showroom-reference material (line C-demo):
@@ -1011,9 +1012,23 @@ impl Store {
         let Some(pages) = self.product_material_pages(material, language)? else {
             return Ok(None);
         };
-        let requested = language
-            .map(|l| l.trim().to_ascii_lowercase())
-            .filter(|l| !l.is_empty());
+        let normalize = |code: &str| crate::store::lang_code_of(code)
+            .trim().to_ascii_lowercase().replace('_', "-");
+        let requested = language.map(normalize).filter(|l| !l.is_empty());
+        let mut fallback_languages = Vec::new();
+        let mut all_in_language = false;
+        if let Some(want) = requested {
+            all_in_language = !pages.is_empty();
+            for page in &pages {
+                let actual = normalize(&page.language);
+                if actual != want {
+                    all_in_language = false;
+                    if !actual.is_empty() && !fallback_languages.contains(&actual) {
+                        fallback_languages.push(actual);
+                    }
+                }
+            }
+        }
         let cover = pages.first();
         let mark_source = match cover {
             Some(first) => self
@@ -1025,11 +1040,8 @@ impl Store {
             cover_version_id: cover.map(|p| p.version_id.clone()).unwrap_or_default(),
             landed_language: cover.map(|p| p.language.clone()).unwrap_or_default(),
             page_count: pages.len(),
-            all_in_language: requested.is_some()
-                && !pages.is_empty()
-                && pages
-                    .iter()
-                    .all(|p| p.language.eq_ignore_ascii_case(requested.as_deref().unwrap_or(""))),
+            all_in_language,
+            fallback_languages,
             mark_source,
             languages: self.product_material_presentable_languages(material)?,
             ref_status: if material.ref_kind == PRODUCT_REF_SHOWROOM {

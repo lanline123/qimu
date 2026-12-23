@@ -842,12 +842,7 @@ pub(super) struct CanonicalWallFact {
     pub(super) entry_version_ids: Vec<String>,
     pub(super) entry_count: usize,
     pub(super) page_count: Option<i64>,
-    pub(super) cover_language: String,
-    /// The cover entry's presentation fell back to another
-    /// language than the preference asked for (the wall's
-    /// 缺译 mark, ruling 2026-12-06 00:19: one shared mark
-    /// for both fallback kinds).
-    pub(super) cover_fell_back: bool,
+    pub(super) fallback_languages: Vec<String>,
     /// Set when the head read failed: the empty fact stands
     /// until this instant instead of being re-derived (two
     /// synchronous reads per listed index) on every frame.

@@ -2032,7 +2032,7 @@ impl App {
                             return;
                         }
                         let total = tiles.len();
-                        let (cols, cell_w) = showroom_columns_for_width(sort_w, 280.0);
+                        let (cols, cell_w) = card_grid(sort_w);
                         for row_start in (0..total).step_by(cols) {
                             let row_end = (row_start + cols).min(total);
                             ui.horizontal_top(|ui| {
@@ -2204,6 +2204,7 @@ impl App {
     /// inside a uniform 20px frame, matching the #20 wall's
     /// vertical-flow discipline.
     fn module_wall_body(&mut self, ui: &mut egui::Ui, ctx: &mut ModuleWallRenderCtx<'_>) {
+        let requested_language = self.pref_lang();
         let mut content_rects: Vec<egui::Rect> = Vec::new();
         // The build-an-index session branch (line XN-2,
         // user ruling 2026-12-07 03:32): while a session
@@ -2277,7 +2278,7 @@ impl App {
         // content's own available_width — one count for
         // every section (perf P2 hoist; the count never
         // varied by section).
-        let (columns, card_w) = showroom_columns_for_width(wall_w, 280.0);
+        let (columns, card_w) = card_grid(wall_w);
         // Row virtualization (perf P2): armed only under a
         // change stamp and with no context menu open (a
         // menu's card must stay real-built while it shows;
@@ -2523,7 +2524,7 @@ impl App {
                                 // streaming count at the 280 minimum, std_card
                                 // bodies — the #20 wall's posture, line UC).
                                 let prev_spacing = ui.spacing().item_spacing;
-                                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                                ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
                                 for row in slots.chunks(columns) {
                                     // Row virtualization (perf
                                     // P2): a row wholly outside
@@ -2847,9 +2848,12 @@ impl App {
                                             };
                                             let mut tags = CardTags {
                                                 draft: tag_draft,
+                                                version: summary,
+                                                missing: !cover.is_empty() && (fell_back ||
+                                                    language_falls_back(&tag_language, &requested_language)),
+                                                empty: !cover.is_empty() && tag_pages == Some(0),
                                                 language: tag_language,
                                                 pages: tag_pages,
-                                                missing: fell_back && !cover.is_empty(),
                                                 ..Default::default()
                                             };
                                             // The #30 caliber (user ruling
@@ -2978,8 +2982,7 @@ impl App {
                                                         .module_card_heights
                                                         .height(&id)
                                                         .unwrap_or(
-                                                            card_w * 9.0 / 16.0
-                                                                + CARD_BODY_H,
+                                                            card_height(card_w),
                                                         ),
                                                 ),
                                             );
@@ -3031,7 +3034,6 @@ impl App {
                                                 card_ui,
                                                 StdCard {
                                                     width: card_w,
-                                                    min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
                                                     title: &name,
                                                     cover: &cover,
                                                     cover_page: 0,
@@ -3039,7 +3041,7 @@ impl App {
                                                     cover_presentation: None,
                                                     selected,
                                                     scope: None,
-                                                    variant: CardVariant::Normal,
+                                                    variant: if tag_draft { CardVariant::Draft } else { CardVariant::Normal },
                                                     cut: self.page_ref.clipboard.is_cut(crate::page_ref_state::ClipPayloadKind::Modules, &id),
                                                 },
                                                 |app, ui| {
@@ -3054,13 +3056,6 @@ impl App {
                                                             ))
                                                             .size(11.5)
                                                             .color(palette_color(TEXT_WEAK)),
-                                                        );
-                                                    }
-                                                    if !summary.is_empty() {
-                                                        ui.label(
-                                                            egui::RichText::new(summary)
-                                                                .size(11.5)
-                                                                .color(palette_color(TEXT_WEAK)),
                                                         );
                                                     }
                                                     card_tag_row(ui, &tags, |ui| {

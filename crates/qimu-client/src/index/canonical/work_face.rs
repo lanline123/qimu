@@ -113,7 +113,7 @@ impl App {
             let missing_translation = if lang.is_empty() {
                 false
             } else if !landed_language.is_empty() {
-                landed_language.to_ascii_lowercase() != lang.to_ascii_lowercase()
+                language_falls_back(&landed_language, &lang)
             } else {
                 canonical_missing_translation(&resolved, &lang)
             };
@@ -149,6 +149,9 @@ impl App {
                 resolved_version_id: resolved_id,
                 page_count,
                 missing_translation,
+                landed_language: if landed_language.is_empty() {
+                    s(&resolved, "language")
+                } else { landed_language },
                 is_latest: entry_policy_is_latest(&s(&stored, "policy_json")),
                 stored,
                 resolved,
@@ -750,15 +753,16 @@ impl App {
                                 pages: card
                                     .map(|c| c.page_count as i64)
                                     .filter(|n| *n > 0),
-                                missing: card
-                                    .is_some_and(|c| c.missing_translation),
+                                language: card.filter(|c| c.missing_translation)
+                                    .map(|c| c.landed_language.clone()).unwrap_or_default(),
+                                missing: card.is_some_and(|c| c.missing_translation),
                                 ..Default::default()
                             },
                         );
                         let width = press.size.x.min(320.0);
                         let size = egui::vec2(
                             width,
-                            width * 9.0 / 16.0 + CARD_BODY_H,
+                            card_height(width),
                         );
                         let grab = egui::vec2(
                             press.grab.x * size.x / press.size.x.max(1.0),
@@ -930,7 +934,7 @@ impl App {
             card.is_latest,
             card.page_count,
             &s(&card.resolved, "entry_json"),
-            card.missing_translation,
+            card.missing_translation.then_some(card.landed_language.as_str()),
             None,
             card_inner_width,
             Some(EntryCardEdit {
@@ -955,7 +959,7 @@ impl App {
         is_latest: bool,
         page_count: usize,
         entry_json: &str,
-        missing_translation: bool,
+        fallback_language: Option<&str>,
         note: Option<&str>,
         card_inner_width: f32,
         mut edit: Option<EntryCardEdit>,
@@ -1119,13 +1123,12 @@ impl App {
                                     palette_color(ACCENT_DEEP),
                                     CHIP_BLUE_BG,
                                 );
-                                // The missing-translation mark
-                                // rides directly behind the
-                                // page number (ruling
-                                // 2026-12-03): solid bright
-                                // red, white text.
-                                if missing_translation && editable {
-                                    chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                                if let Some(language) = fallback_language {
+                                    card_tags(ui, &CardTags {
+                                        language: language.to_owned(),
+                                        missing: true,
+                                        ..Default::default()
+                                    });
                                 }
                                 let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
                                 // The title in a fixed-width
@@ -1460,7 +1463,7 @@ impl App {
             is_latest,
             page_count,
             entry_json,
-            false,
+            None,
             note,
             card_inner_width,
             None,

@@ -516,7 +516,7 @@ impl App {
                             // menu is open (its card stays
                             // real-built).
                             let (columns, card_w) =
-                                showroom_columns_for_width(wall_w, 280.0);
+                                card_grid(wall_w);
                             let pref = self.pref_lang();
                             let virt = self
                                 .index
@@ -806,7 +806,7 @@ impl App {
                                         }
                                     };
                                 let prev_spacing = ui.spacing().item_spacing;
-                                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                                ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
                                 for row in display_items.chunks(columns) {
                                     // Row virtualization (perf
                                     // P2, the #30 wall's
@@ -979,8 +979,6 @@ impl App {
                                                 .unwrap_or_default();
                                             let entry_count =
                                                 fact.map(|f| f.entry_count).unwrap_or(0);
-                                            let fell_back =
-                                                fact.map(|f| f.cover_fell_back).unwrap_or(false);
                                             let created = fmt_time(i(index, "created_ms"));
                                             // The merged tags (user ruling
                                             // 2026-12-06 23:08): the index
@@ -988,13 +986,10 @@ impl App {
                                             // 缺译, on a fell-back cover.
                                             let tags = CardTags {
                                                 pages: fact.and_then(|f| f.page_count),
-                                                language: fact.filter(|f| f.cover_fell_back).map(|f| f.cover_language.clone()).unwrap_or_default(),
-                                                missing: fell_back && !cover.is_empty(),
-                                                ..Default::default()
+                                                ..CardTags::from_fallbacks(fact.map(|f| f.fallback_languages.clone()).unwrap_or_default())
                                             };
                                             let card = StdCard {
                                                 width: card_w,
-                                                min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
                                                 title: &name,
                                                 cover,
                                                 cover_page: fact.map_or(0, |f| f.cover_page),
@@ -1101,7 +1096,7 @@ impl App {
                                                         .index
                                                         .canonical_card_heights
                                                         .height(&id)
-                                                        .unwrap_or(card.min_height);
+                                                        .unwrap_or(card_height(card.width));
                                                     let (slot_rect, _) = ui
                                                         .allocate_exact_size(
                                                             egui::vec2(card_w, slot_h),
@@ -1158,7 +1153,7 @@ impl App {
                                                             .canonical_card_heights
                                                             .height(&id)
                                                             .unwrap_or(
-                                                                card.min_height,
+                                                                card_height(card.width),
                                                             );
                                                         let slot_rect =
                                                             egui::Rect::from_min_size(
@@ -1889,10 +1884,7 @@ impl App {
                                 cover_presentation: None,
                                 tags: CardTags {
                                     pages: fact.and_then(|f| f.page_count),
-                                    language: fact.filter(|f| f.cover_fell_back).map(|f| f.cover_language.clone()).unwrap_or_default(),
-                                    missing: fact.is_some_and(|f| f.cover_fell_back)
-                                        && !cover.is_empty(),
-                                    ..CardTags::default()
+                                    ..CardTags::from_fallbacks(fact.map(|f| f.fallback_languages.clone()).unwrap_or_default())
                                 },
                                 extra_tags,
                             }

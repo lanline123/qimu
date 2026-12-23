@@ -1082,7 +1082,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_max_width(wall_w);
                         let (columns, width) =
-                            showroom_columns_for_width(wall_w, 280.0);
+                            card_grid(wall_w);
                         if matches!(scroll_target, Some(None)) {
                             ui.scroll_to_cursor(Some(egui::Align::TOP));
                         }
@@ -1193,7 +1193,7 @@ impl App {
                             // below keep the list's
                             // standing spacing.
                             let prev_spacing = ui.spacing().item_spacing;
-                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                            ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
                             let sec_start = self.products.frame_rects.len();
                             // The placeholder grid (drag-float
                             // batch, user ruling 2026-12-21):
@@ -1240,7 +1240,7 @@ impl App {
                                         .zip(group.iter())
                                         .collect();
                                     let card_h =
-                                        width * 9.0 / 16.0 + CARD_BODY_H;
+                                        card_height(width);
                                     let mut layout: Vec<(String, egui::Rect)> =
                                         Vec::new();
                                     for row in slots.chunks(columns.max(1)) {
@@ -1864,7 +1864,7 @@ impl App {
         if !clip.contains(pos) {
             return;
         }
-        let (cover, missing) = seat
+        let (cover, fallback_language) = seat
             .ids
             .first()
             .and_then(|id| {
@@ -1876,7 +1876,7 @@ impl App {
                         let pair = self.pd_cover_of(p);
                         (
                             pair.vid.clone(),
-                            pair.fell_back && !pair.vid.is_empty(),
+                            pair.fallback_language,
                         )
                     })
             })
@@ -1888,7 +1888,8 @@ impl App {
             None,
             None,
             CardTags {
-                missing,
+                missing: !fallback_language.is_empty(),
+                language: fallback_language,
                 ..Default::default()
             },
         );
@@ -2043,7 +2044,6 @@ impl App {
             ui,
             StdCard {
                 width,
-                min_height: width * 9.0 / 16.0 + CARD_BODY_H,
                 title: &name,
                 cover: &cover,
                 cover_page: 0,
@@ -2070,7 +2070,8 @@ impl App {
                     // only one of the four is 缺译, on a
                     // fell-back cover presentation.
                     &CardTags {
-                        missing: cover_pair.fell_back && !cover.is_empty(),
+                        missing: !cover_pair.fallback_language.is_empty(),
+                        language: cover_pair.fallback_language.clone(),
                         ..Default::default()
                     },
                     |ui| {
@@ -2851,6 +2852,13 @@ impl App {
                 };
                 PdMatPresent {
                     cover_vid: s(&v, "cover_vid"),
+                    fallback_languages: match v["fallback_languages"].as_array() {
+                        Some(values) => values.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+                        None => {
+                            let actual = s(&v, "landed_language");
+                            if language_falls_back(&actual, &code) { vec![actual] } else { Vec::new() }
+                        }
+                    },
                     mark: Some(mark),
                     review: v
                         .get("mark")
@@ -2860,6 +2868,7 @@ impl App {
             }
             None => PdMatPresent {
                 cover_vid: src.stand_cover.clone(),
+                fallback_languages: Vec::new(),
                 mark: Some(LangSwitchMark::Kept),
                 review: None,
             },
@@ -3034,6 +3043,7 @@ impl App {
             }
             results[idx] = Some(PdMatPresent {
                 cover_vid: src.stand_cover.clone(),
+                fallback_languages: Vec::new(),
                 mark: Some(LangSwitchMark::Kept),
                 review: None,
             });
@@ -3048,6 +3058,7 @@ impl App {
                         .map(|r| {
                             r.clone().unwrap_or(PdMatPresent {
                                 cover_vid: String::new(),
+                                fallback_languages: Vec::new(),
                                 mark: None,
                                 review: None,
                             })
@@ -3075,7 +3086,7 @@ impl App {
             .cloned()
             .unwrap_or_else(|| IndexCover {
                 vid: s(p, "cover_ref"),
-                fell_back: false,
+                fallback_language: String::new(),
             })
     }
 
@@ -3112,14 +3123,14 @@ impl App {
         if cover_ref.starts_with("img:") {
             return IndexCover {
                 vid: cover_ref,
-                fell_back: false,
+                fallback_language: String::new(),
             };
         }
         let pref = self.pref_lang();
         if pref.is_empty() {
             return IndexCover {
                 vid: cover_ref,
-                fell_back: false,
+                fallback_language: String::new(),
             };
         }
         if let Some((_, landed, _)) = self
@@ -3129,12 +3140,12 @@ impl App {
         {
             return IndexCover {
                 vid: cover_ref,
-                fell_back: !landed.is_empty() && lang_code_of(&landed) != pref,
+                fallback_language: if language_falls_back(&landed, &pref) { landed } else { String::new() },
             };
         }
         IndexCover {
             vid: cover_ref,
-            fell_back: false,
+            fallback_language: String::new(),
         }
     }
 
@@ -3755,9 +3766,9 @@ impl App {
                     ui.add_space(8.0);
                     continue;
                 }
-                let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
+                let (columns, width) = card_grid(wall_w);
                 let prev_spacing = ui.spacing().item_spacing;
-                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
                 // The placeholder grid (drag-float batch):
                 // the dragged batch leaves its home folder
                 // section, a placeholder slot stands at the
@@ -3795,7 +3806,7 @@ impl App {
                                 .map(String::as_str)
                                 .zip(rows.iter())
                                 .collect();
-                        let card_h = width * 9.0 / 16.0 + CARD_BODY_H;
+                        let card_h = card_height(width);
                         let mut layout: Vec<(String, egui::Rect)> = Vec::new();
                         for row in slots.chunks(columns.max(1)) {
                             ui.horizontal_top(|ui| {
@@ -4977,7 +4988,6 @@ impl App {
             ui,
             StdCard {
                 width,
-                min_height: width * 9.0 / 16.0 + CARD_BODY_H,
                 title: &title,
                 cover: &cover_vid,
                 cover_page: 0,
@@ -5012,15 +5022,14 @@ impl App {
                     }
                     if let Some(p) = &present {
                         match p.mark {
-                            Some(LangSwitchMark::Missing {
-                                scattered: false,
-                                marked,
-                            }) => chip(
-                                ui,
-                                tr(if marked { "已标缺译" } else { "缺译" }),
-                                egui::Color32::WHITE,
-                                CHIP_RED_BG,
-                            ),
+                            Some(LangSwitchMark::Missing { scattered: false, marked }) => {
+                                let mut tags = CardTags::from_fallbacks(p.fallback_languages.clone());
+                                tags.missing = !marked;
+                                card_tags(ui, &tags);
+                                if marked {
+                                    badge(ui, tr("已标缺译"), BadgeTone::Warn);
+                                }
+                            }
                             Some(LangSwitchMark::Missing {
                                 scattered: true,
                                 ..
@@ -6287,6 +6296,7 @@ pub(super) struct PdMatSrc {
 /// ride); other kinds leave it None.
 #[derive(Clone)]
 pub(super) struct PdMatPresent {
+    pub(super) fallback_languages: Vec<String>,
     pub(super) cover_vid: String,
     pub(super) mark: Option<crate::index::LangSwitchMark>,
     pub(super) review: Option<String>,

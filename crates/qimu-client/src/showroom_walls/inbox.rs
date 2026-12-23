@@ -48,7 +48,7 @@ impl App {
         let title = self.obj_name(item, "title", None);
         let id = s(item, "item_id");
         let cover = self.showroom_cover(&id);
-        let cover_fb = self.showroom_cover_fell_back(&id);
+        let language_tags = self.showroom_language_tags(&id);
         let saved = self.share_in_library(item);
         // The offline state (T3 ruling), computed once
         // for the body closure and the context menu below.
@@ -103,8 +103,7 @@ impl App {
                 // caller's own, after the four.
                 let tags = CardTags {
                     pages: pages.filter(|n| *n > 0),
-                    missing: cover_fb && !cover.is_empty(),
-                    ..Default::default()
+                    ..language_tags
                 };
                 card_tag_row(ui, &tags, |ui| {
                     app.missing_chip(ui, &id, true);

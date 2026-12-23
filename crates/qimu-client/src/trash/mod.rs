@@ -130,7 +130,7 @@ fn trash_cover_lang<'a>(
 ) -> Option<&'a str> {
     languages
         .iter()
-        .find(|l| l.as_str() == pref)
+        .find(|l| card_lang_code(l) == card_lang_code(pref))
         .or_else(|| languages.first())
         .map(String::as_str)
 }
@@ -960,8 +960,8 @@ impl App {
             } else {
                 &[]
             };
-            let (columns, card_w) = showroom_columns_for_width(wall_w, 280.0);
-            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+            let (columns, card_w) = card_grid(wall_w);
+            ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
             for chunk in version_rows.chunks(columns) {
                 ui.horizontal_top(|ui| {
                     for row in chunk {
@@ -988,10 +988,6 @@ impl App {
                             ui,
                             StdCard {
                                 width: card_w,
-                                // Cover + the one body height +
-                                // the meta line and the action
-                                // row under the dashed rule.
-                                min_height: card_w * 9.0 / 16.0 + CARD_BODY_H + 56.0,
                                 title: &row.module_name,
                                 cover: &row.version_id,
                                 cover_page: 0,
@@ -1002,27 +998,19 @@ impl App {
                                 cover_presentation: None,
                                 selected: selected.contains(&row.version_id),
                                 scope: None,
-                                variant: CardVariant::Normal,
+                                variant: if row.kind == "draft" { CardVariant::Draft } else { CardVariant::Normal },
                                 cut: false,
                             },
                             |_app, ui| {
-                                card_tag_row(
-                                    ui,
-                                    &CardTags {
-                                        draft: row_c.kind == "draft",
-                                        ..Default::default()
-                                    },
-                                    |ui| {
-                                        if row_c.kind == "formal" {
-                                            chip(
-                                                ui,
-                                                &row_c.version_label(),
-                                                palette_color(TEXT_WEAK),
-                                                palette_color(CHIP_GRAY_BG),
-                                            );
-                                        }
-                                    },
-                                );
+                                let lang = trash_cover_lang(&row_c.languages, &pref).unwrap_or_default();
+                                let tags = CardTags {
+                                    draft: row_c.kind == "draft",
+                                    version: if row_c.kind == "formal" { row_c.version_label() } else { String::new() },
+                                    language: lang.into(),
+                                    missing: language_falls_back(lang, &pref),
+                                    ..Default::default()
+                                };
+                                card_tag_row(ui, &tags, |_| {});
                                 std_list_card_meta(ui, |ui| {
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -1162,9 +1150,6 @@ impl App {
                                 ui,
                                 StdCard {
                                     width: card_w,
-                                    min_height: card_w * 9.0 / 16.0
-                                        + CARD_BODY_H
-                                        + 56.0,
                                     title: &row.name,
                                     cover: &row.cover_version_id,
                                     cover_page: 0,
@@ -1179,11 +1164,13 @@ impl App {
                                     cut: false,
                                 },
                                 |_app, ui| {
-                                    card_tag_row(
-                                        ui,
-                                        &CardTags::default(),
-                                        |_ui| {},
-                                    );
+                                    let lang = trash_cover_lang(&row_c.cover_languages, &pref).unwrap_or_default();
+                                    let tags = CardTags {
+                                        language: lang.into(),
+                                        missing: language_falls_back(lang, &pref),
+                                        ..Default::default()
+                                    };
+                                    card_tag_row(ui, &tags, |_| {});
                                     std_list_card_meta(ui, |ui| {
                                         ui.label(
                                             egui::RichText::new(format!(
@@ -1314,9 +1301,6 @@ impl App {
                                 ui,
                                 StdCard {
                                     width: card_w,
-                                    min_height: card_w * 9.0 / 16.0
-                                        + CARD_BODY_H
-                                        + 56.0,
                                     title: &row.name,
                                     cover: "",
                                     cover_page: 0,
@@ -1475,9 +1459,6 @@ impl App {
                                     ui,
                                     StdCard {
                                         width: card_w,
-                                        min_height: card_w * 9.0 / 16.0
-                                            + CARD_BODY_H
-                                            + 56.0,
                                         title: &s(row, "title"),
                                         cover: &cover,
                                         cover_page: 0,

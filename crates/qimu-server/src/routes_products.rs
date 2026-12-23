@@ -230,6 +230,7 @@ pub(crate) async fn get_product_material_presentation_h(
             "landed_language": pres.landed_language,
             "page_count": pres.page_count,
             "all_in_language": pres.all_in_language,
+            "fallback_languages": pres.fallback_languages,
             "mark": pres.mark_source,
             "languages": pres.languages,
             "ref_status": pres.ref_status,

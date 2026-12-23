@@ -498,11 +498,7 @@ impl App {
                 .collect(),
             entry_count: entries.len(),
             page_count: head.as_ref().and_then(|v| v["page_count"].as_i64()),
-            cover_language: first.map(|e| s(e, "language")).unwrap_or_default(),
-            cover_fell_back: match first {
-                Some(e) if !lang.is_empty() => canonical_missing_translation(e, &lang),
-                _ => false,
-            },
+            fallback_languages: fallback_languages(&entries, &lang),
             // A failed head read caches as a short-lived
             // negative fact: not caching it at all made the
             // wall re-derive (branches probe + head read,

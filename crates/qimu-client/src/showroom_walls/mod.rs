@@ -1034,7 +1034,7 @@ impl App {
                     .cloned()
             })
             .or_else(|| self.group_space_item(id));
-        let (cover, cover_fb) = self.library_cover(id);
+        let cover = self.library_cover(id);
         let presentation = item
             .as_ref()
             .is_some_and(|it| {
@@ -1055,8 +1055,8 @@ impl App {
             presentation,
             CardTags {
                 pages,
-                missing: cover_fb && !cover.is_empty(),
-                ..Default::default()
+                version: item.as_ref().map(|e| s(e, "release_number")).unwrap_or_default(),
+                ..self.showroom_language_tags(id)
             },
         )
     }
@@ -1121,7 +1121,7 @@ impl App {
         }
         let size = egui::vec2(
             cover_size.x,
-            cover_size.x * 9.0 / 16.0 + CARD_BODY_H,
+            card_height(cover_size.x),
         );
         let rect = drag_ghost_rect(pos, grab, size, clip);
         let face = self.sr_drag_face(ids.first().map(String::as_str).unwrap_or(""), title);
@@ -1155,61 +1155,28 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Whether a live item's wall cover is a fallback
-    /// presentation (wall language-follow, user ruling
-    /// 2026-12-04: the preference has no counterpart, the
-    /// first language stands in) — the fact the wall cards
-    /// mark 缺译 with. Rides the cover resolution itself;
-    /// no extra fetch for the mark.
-    pub(super) fn showroom_cover_fell_back(&self, item_id: &str) -> bool {
-        let item = self
-            .showroom_live
-            .iter()
-            .find(|item| item["id"] == item_id)
-            .cloned()
-            // Group-zone items: see `showroom_cover`.
-            .or_else(|| self.group_space_item(item_id));
-        let Some(item) = item else {
-            return false;
-        };
-        if !showroom_is_canon(&item) {
-            return false;
-        }
-        // The presented entry's reported language against
-        // the caller's preference, the local_row_cover
-        // derivation.
+    /// The cover and later modules can land in different languages.
+    pub(super) fn showroom_language_tags(&self, id: &str) -> CardTags {
         let pref = self.pref_lang();
-        showroom_canon_entries(&item)
-            .first()
-            .map(|e| {
-                let lang = s(e, "language");
-                !pref.is_empty()
-                    && !lang.is_empty()
-                    && lang_code_of(&lang) != pref
-            })
-            .unwrap_or(false)
+        if let Some(item) = self.local_showroom.iter().chain(&self.showroom_live)
+            .find(|item| item["id"] == id) {
+            return CardTags::for_showroom(item, &pref);
+        }
+        self.group_space_item(id)
+            .map(|item| CardTags::for_showroom(&item, &pref))
+            .unwrap_or_default()
     }
 
-    /// Cover for a library （收藏） row whose item is no longer
-    /// in `showroom_live` (delisted items stay in the library):
-    /// the live lookup first, then a local showroom row of
-    /// the same id (locally submitted items never enter
-    /// `showroom_live`). Empty only when no source exists at
-    /// all. The second element is the fallback flag the card
-    /// marks 缺译 with, from whichever source answered.
-    pub(super) fn library_cover(&self, item_id: &str) -> (String, bool) {
+    pub(super) fn library_cover(&self, item_id: &str) -> String {
         let cover = self.showroom_cover(item_id);
         if !cover.is_empty() {
-            return (cover, self.showroom_cover_fell_back(item_id));
+            return cover;
         }
-        if let Some(e) = self.local_showroom.iter().find(|e| s(e, "id") == item_id) {
-            if let Some(pair) = local_row_cover(e, &self.pref_lang()) {
-                if !pair.0.is_empty() {
-                    return pair;
-                }
-            }
-        }
-        (String::new(), false)
+        self.local_showroom.iter()
+            .find(|item| item["id"] == item_id)
+            .and_then(|row| local_row_cover(row, &self.pref_lang()))
+            .map(|(cover, _)| cover)
+            .unwrap_or_default()
     }
 
     pub(super) fn showroom_cards(
@@ -1233,9 +1200,8 @@ impl App {
         // 12) item spacing, saved and restored around the
         // grid exactly as the #30 wall does.
         let prev_spacing = ui.spacing().item_spacing;
-        ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-        let (columns, width) = showroom_columns_for_width(wall_w, 280.0);
-        let card_w = (width - 2.0).max(1.0);
+        ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
+        let (columns, card_w) = card_grid(wall_w);
         // The placeholder grid (drag-float batch, user
         // ruling 2026-12-21): while an order drag stands
         // armed on a card of this group, the group renders
@@ -1330,7 +1296,7 @@ impl App {
                     .map(String::as_str)
                     .zip(items.iter())
                     .collect();
-                let card_h = card_w * 9.0 / 16.0 + CARD_BODY_H;
+                let card_h = card_height(card_w);
                 let mut layout: Vec<(String, egui::Rect)> = Vec::new();
                 for row in slots.chunks(columns.max(1)) {
                     ui.horizontal_top(|ui| {
@@ -1438,7 +1404,6 @@ impl App {
                 // overview. This forwarder used to pin the
                 // height to 0 and swallow the variant; both
                 // now carry the caller's real values.
-                min_height: width * 9.0 / 16.0 + CARD_BODY_H,
                 title,
                 cover,
                 cover_page: if presentation.is_some() { 0 } else {
@@ -2775,9 +2740,7 @@ pub(super) fn local_row_cover(e: &Value, pref: &str) -> Option<(String, bool)> {
     if vid.is_empty() {
         return None;
     }
-    let lang = s(first, "language");
-    let fell_back =
-        !pref.is_empty() && !lang.is_empty() && lang_code_of(&lang) != pref;
+    let fell_back = language_falls_back(&s(first, "language"), pref);
     Some((vid, fell_back))
 }
 
