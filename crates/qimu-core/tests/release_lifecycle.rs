@@ -287,18 +287,29 @@ fn graph_carries_per_branch_tags_for_shared_commit() {
     assert_eq!(row["id"], first);
     assert_eq!(row["branch"], "main");
     assert_eq!(row["tag"], "v1.0.0");
-    assert_eq!(row["tags"], serde_json::json!([{"branch": "dev", "tag": "v1.0.0"}]));
+    // de09250c: each tag also carries its numeric version
+    // and release id, so the history face can sort and
+    // manage tags without a second lookup.
+    let tags = row["tags"].as_array().unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0]["branch"], "dev");
+    assert_eq!(tags[0]["tag"], "v1.0.0");
+    assert_eq!(tags[0]["number"], serde_json::json!([1, 0, 0]));
+    assert!(tags[0]["release_id"].as_str().unwrap().starts_with("release_"));
     // Main tags the same commit independently; both stand.
     s.publish_local_release(&index, "main", &first, "tester")
         .unwrap();
     let graph = s.module_index_commit_graph(&index).unwrap();
-    assert_eq!(
-        graph["commits"][0]["tags"],
-        serde_json::json!([
-            {"branch": "dev", "tag": "v1.0.0"},
-            {"branch": "main", "tag": "v1.0.0"}
-        ])
-    );
+    let tags = graph["commits"][0]["tags"].as_array().unwrap();
+    assert_eq!(tags.len(), 2);
+    assert_eq!(tags[0]["branch"], "dev");
+    assert_eq!(tags[1]["branch"], "main");
+    for tag in tags {
+        assert_eq!(tag["tag"], "v1.0.0");
+        assert_eq!(tag["number"], serde_json::json!([1, 0, 0]));
+        assert!(tag["release_id"].as_str().unwrap().starts_with("release_"));
+    }
+    assert_ne!(tags[0]["release_id"], tags[1]["release_id"]);
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -525,18 +536,19 @@ fn default_release_folder_inheritance_and_remove_version() {
         .publish_local_release(&index, "main", &first, "tester")
         .unwrap();
     // The show inherits the index folder path, mirrored
-    // into the showroom tree by name.
+    // into the library tree by name (de09250c: the local
+    // demo wall reads library-scope folders).
     let folders = s.list_folders().unwrap();
     let show_folder = s.get_showroom(&show).unwrap().unwrap().folder_id.unwrap();
     let leaf = folders.iter().find(|f| f.id == show_folder).unwrap();
-    assert_eq!((leaf.scope.as_str(), leaf.name.as_str()), ("showroom", "二级"));
+    assert_eq!((leaf.scope.as_str(), leaf.name.as_str()), ("library", "二级"));
     let leaf_parent = folders
         .iter()
         .find(|f| Some(&f.id) == leaf.parent_id.as_ref())
         .unwrap();
     assert_eq!(
         (leaf_parent.scope.as_str(), leaf_parent.name.as_str()),
-        ("showroom", "一级")
+        ("library", "一级")
     );
     let entries = s.read_module_index_entries(&first).unwrap();
     let next = s
