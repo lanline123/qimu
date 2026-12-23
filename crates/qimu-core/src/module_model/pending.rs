@@ -53,20 +53,18 @@ pub(crate) fn delete_index_rows(conn: &mut Connection, index_id: &str) -> rusqli
 /// shared by the bin move (`delete_index`) and the
 /// physical cascade (`delete_index_rows_in_tx`, so a purge
 /// re-checks references that appeared while the index sat
-/// in the bin). (Folder Trash reaches neither: it refuses
-/// whole while an index sits in the subtree — kept whole
-/// by user ruling 2026-12-21 even now that indexes have a
-/// bin of their own.)
+/// in the bin). Folder Trash bins subtree indexes through
+/// the same `bin_index` door (65ee4981).
 fn ensure_index_unreferenced(tx: &Connection, index_id: &str) -> rusqlite::Result<()> {
-    // Legacy direct anchors still depend on their original workspace.
-    // Reference guard (user ruling 2026-12-20: both
-    // guards kept whole): an index still referenced by a
-    // showroom item, a product material, a folder's main
-    // index seat, or a share / link-share record refuses
-    // deletion whole, so no live record is left pointing
-    // at a vanished index. Tables (and the folders
-    // column) are probed first: a module-model-only
-    // database may not carry the store tables at all.
+    // Legacy direct anchors still depend on their original
+    // workspace: a showroom item anchored straight on this
+    // index refuses deletion whole. Every other reference
+    // recycles independently (65ee4981): product materials
+    // and share rows stand while the index is binned (purge
+    // clears its share rows), and a folder main-index seat
+    // is vacated into index_folder_links for restore.
+    // Tables (and the folders column) are probed first: a
+    // module-model-only database may not carry them.
     let has_table = |table: &str| -> rusqlite::Result<bool> {
         tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",

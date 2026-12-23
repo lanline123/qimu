@@ -2044,10 +2044,9 @@ impl Store {
     /// binned and are only re-filed); products the delete
     /// put behind the overlay come back with their rows
     /// dropped, re-filed by the restored folder itself.
-    /// Indexes
-    /// never ride a Trash snapshot (delete_folder refuses
-    /// Trash whole while one sits in the subtree), so the
-    /// restore has no index arm at all.
+    /// Indexes ride the Trash snapshot since 65ee4981:
+    /// ones the delete binned are restored, ones binned
+    /// before it stay binned.
     pub fn restore_folder_delete(&self, snap: &FolderDeleteSnapshot) -> SResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         for f in std::iter::once(&snap.root).chain(snap.subtree.iter()) {

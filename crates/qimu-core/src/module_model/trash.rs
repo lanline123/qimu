@@ -111,9 +111,9 @@ pub(crate) fn convert_fixed_head_entries_to_latest(
 /// operation (rulings 2026-12-05 23:37-23:48). Deletion is a state
 /// change, not physical removal: the version rows, their language
 /// groups and page references all stay intact so the versions can be
-/// restored later. The request must belong to one module, contain no
-/// duplicate IDs, and must not remove the module's last active formal
-/// version (versions in the bin do not count as active stock). Fixed
+/// restored later. The request must belong to one module and contain
+/// no duplicate IDs; removing the last active formal version is
+/// allowed and leaves an empty module (65ee4981). Fixed
 /// index entries in live branch heads that point at a trashed version
 /// convert to the follow-latest policy in the same transaction, with
 /// a system commit as the trace (ruling 2026-12-06 00:11); stored
@@ -201,8 +201,9 @@ pub fn list_trashed_versions(conn: &Connection, module_id: &str) -> rusqlite::Re
 }
 
 /// Restore a version from the recycle bin (rulings 2026-12-05
-/// 23:46-23:48). Index entries that were converted to follow-latest
-/// when the version was trashed are NOT pulled back. A formal version keeps its
+/// 23:46-23:48). Index entries converted to follow-latest when the
+/// version was trashed regain their locked policy (65ee4981; the
+/// client door can decline via `restore_with_locks`). A formal version keeps its
 /// original number unless another active formal version took that
 /// number while it was in the bin; then a fresh number is generated
 /// from the module's current greatest active formal number with the
@@ -762,13 +763,10 @@ pub fn list_trashed_modules(conn: &Connection) -> rusqlite::Result<Vec<TrashedMo
 /// operation (line XT-1, gap G5; the module-level counterpart
 /// of `delete_versions`). The module row stays; every active
 /// version of the module moves into the version bin in the
-/// same transaction, stamped with this move's batch ID, and
-/// fixed index entries pointing at those versions convert to
-/// follow-latest with the usual system-commit trace. The
-/// "never remove a module's last active formal version"
-/// invariant of `delete_versions` deliberately does NOT apply
-/// here: the module as a whole is leaving, and the invariant
-/// constrains version deletion inside a living module only.
+/// same transaction, stamped with this move's batch ID. Fixed
+/// index entries pointing at those versions keep their locked
+/// policy as placeholders (65ee4981), so restoring the module
+/// restores the lock with it.
 /// Versions already in the bin on their own keep their empty
 /// batch stamp and are not the module batch's to restore;
 /// consumed version identities are historical tombstones and
