@@ -247,24 +247,30 @@ impl App {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
         let prepared = PreparedShow::build(&mut self.show_models, spec, &|| false)?;
-        self.adopt_prepared_show(title, prepared, mode, from, None)
+        self.adopt_prepared_show(title, prepared, mode, from, None, false)
             .map(|_| ())
     }
 
     /// Adopt a prepared deck into a fresh guest; returns the
     /// adopt segment's milliseconds (guest construction +
     /// document clone + start_show) for the show.start line.
-    /// `presented_alpha` carries the pending wait's first-frame
-    /// fade-in opacity into the stage reveal (prepare.rs), so
-    /// the blur-to-clear crossfade has no opacity step at the
-    /// landing; `None` when no picture was presented.
+    /// `presented` carries the pending wait's last presented
+    /// first-frame (opacity, matte) into the stage reveal
+    /// (prepare.rs), so the blur-to-clear crossfade starts
+    /// from exactly the frame on screen; `None` when no
+    /// picture was presented. `entered_fullscreen` says the
+    /// pending wait already sent the fullscreen command for
+    /// this window: sending it again while the native resize
+    /// is still in flight (the viewport flag not yet updated)
+    /// restarts the resize the picture is meant to cover.
     fn adopt_prepared_show(
         &mut self,
         title: &str,
         prepared: PreparedShow,
         mode: DcMode,
         from: usize,
-        presented_alpha: Option<f32>,
+        presented: Option<(f32, egui::Color32)>,
+        entered_fullscreen: bool,
     ) -> Result<u128, String> {
         let adopt_started = std::time::Instant::now();
         let PreparedShow { doc, build_damage, notice, started, preview, timings: _ } = prepared;
@@ -298,9 +304,11 @@ impl App {
                 return Err(e);
             }
         };
-        show.set_start_preview(from, preview, presented_alpha);
-        if let Some(ctx) = &self.egui_ctx {
-            show.request_fullscreen(ctx);
+        show.set_start_preview(from, preview, presented);
+        if !entered_fullscreen {
+            if let Some(ctx) = &self.egui_ctx {
+                show.request_fullscreen(ctx);
+            }
         }
         let d = show.damage;
         self.harvest_preload();

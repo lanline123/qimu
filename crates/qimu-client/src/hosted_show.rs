@@ -40,9 +40,10 @@
 mod stage;
 pub(crate) use stage::FALLBACK as SHOW_MATTE;
 /// The first-frame reveal seat shared with the pending wait
-/// (prepare.rs): one duration, easing, blur and matte for the
-/// fade-in half and the crossfade-out half.
-pub(crate) use stage::{blurred_preview, ease_out_cubic, preview_matte, REVEAL_DURATION};
+/// (prepare.rs): one presented-frame clock, start opacity
+/// and blur for the fade-in half and the crossfade-out
+/// half, so the two halves compose one continuous picture.
+pub(crate) use stage::{blurred_preview, RevealClock, REVEAL_START_ALPHA};
 
 use base64::Engine as _;
 use deckcraft_engine::Session;
@@ -306,20 +307,25 @@ impl HostedShow {
         })
     }
 
-    /// Hand the stage its first-frame picture. `presented_alpha`
-    /// is the opacity the pending wait had already faded the
-    /// picture to when the guest landed, so the reveal
-    /// crossfade continues from exactly there; `None` (the
-    /// picture was never presented) arms it fully opaque.
+    /// Hand the stage its first-frame picture. `presented`
+    /// is the pending wait's last presented (opacity, matte)
+    /// when the picture was already on screen, so the reveal
+    /// crossfade continues from exactly that frame; `None`
+    /// (never presented) arms it from the reveal's start
+    /// opacity over the host panel colour. A picture that
+    /// already presented is kept even if the guest's start
+    /// slide disagrees — it is on screen either way, and
+    /// dropping it would flash its replacement; an
+    /// unpresented picture for the wrong slide is dropped.
     pub fn set_start_preview(
         &mut self,
         from: usize,
         preview: Option<egui::ColorImage>,
-        presented_alpha: Option<f32>,
+        presented: Option<(f32, egui::Color32)>,
     ) {
-        if self.app.show_slide() == Some(from) {
+        if presented.is_some() || self.app.show_slide() == Some(from) {
             self.stage.preview = preview;
-            self.stage.preview_from_alpha = presented_alpha;
+            self.stage.presented = presented;
         }
     }
 
