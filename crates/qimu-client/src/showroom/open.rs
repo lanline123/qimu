@@ -99,7 +99,12 @@ impl App {
             self.msg = tr("该演示已在本机删除（原件在服务器上未动）").to_string();
             return;
         }
-        self.showroom.stack.pop_to(0);
+        // Toolbar view switches use the same parent as a double-click.
+        // Unrelated jumps still start at the showroom root.
+        let parent = self.showroom.stack.frames.iter().position(|frame| {
+            matches!(frame, SrFrame::History(page) if item["showroom_id"] == page.show)
+        }).unwrap_or(0);
+        self.showroom.stack.pop_to(parent);
         self.push_showroom_deck(item);
     }
 

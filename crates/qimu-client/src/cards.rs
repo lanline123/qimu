@@ -1869,7 +1869,7 @@ impl App {
         for frame in self.showroom.stack.iter_mut() {
             let item = match frame {
                 SrFrame::Deck(st) => &mut st.item,
-                SrFrame::Wall => continue,
+                SrFrame::Wall | SrFrame::History(_) => continue,
             };
             if item.get("id").and_then(|v| v.as_str()) == Some(item_id) {
                 item["title"] = json!(name);

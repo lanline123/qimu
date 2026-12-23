@@ -373,6 +373,7 @@ impl App {
             }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(_) => true,
+                SrFrame::History(_) => false,
                 SrFrame::Wall => !self.showroom.targets().is_empty(),
             },
             Page::Products => match self.products.stack.top() {
@@ -494,6 +495,7 @@ impl App {
                 SrFrame::Deck(st) => {
                     push_entry_refs(&mut ask.version_refs, &st.item);
                 }
+                SrFrame::History(_) => {}
                 SrFrame::Wall => {
                     for id in self.showroom.targets() {
                         if let Some(item) = self.translate_find_showroom_item(&id) {

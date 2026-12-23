@@ -675,6 +675,7 @@ impl App {
                     // The deck's page wall (phase 2): the
                     // fragment joins the working order.
                     SrFrame::Deck(_) => Some(PasteLanding::DeckWall),
+                    SrFrame::History(_) => None,
                     SrFrame::Wall => match self.showroom.zone.as_str() {
                         // The 我的 wall: the fragment
                         // becomes a new local deck.

@@ -18,7 +18,7 @@ impl App {
                     st.saved_copy.clone(),
                     st.view_lang.clone(),
                 ),
-                SrFrame::Wall => return,
+                SrFrame::Wall | SrFrame::History(_) => return,
             };
         let switched = view_lang.is_some();
         let item_id = s(&item, "id");

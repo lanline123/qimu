@@ -321,7 +321,6 @@ impl App {
                 self.showroom.inbox_unsaved_only = false;
                 self.showroom.selected_card = None;
                 self.showroom.multi.clear();
-                self.showroom.releases = None;
                 self.showroom.stack.pop_to(0);
                 if self.org_presence() {
                     self.showroom.zone = "org".to_string();
@@ -594,17 +593,16 @@ impl App {
                         vec!["演示厅".to_string(), title, "缩略视图".to_string()],
                     )
                 }
+                SrFrame::History(history) => {
+                    let path = vec![
+                        tr("演示厅").to_owned(),
+                        tr("我的").to_owned(),
+                        history.title.clone(),
+                        tr("历史版本").to_owned(),
+                    ];
+                    PageIdentity::new(Some("12.5"), path.join(" · "), path)
+                }
                 SrFrame::Wall => {
-                    // 12.1–12.4 belonged to the retired library filters.
-                    if let Some(history) = &self.showroom.releases {
-                        let path = vec![
-                            tr("演示厅").to_owned(),
-                            tr("我的").to_owned(),
-                            history.title.clone(),
-                            tr("历史版本").to_owned(),
-                        ];
-                        return PageIdentity::new(Some("12.5"), path.join(" · "), path);
-                    }
                     // Zones take the 10 segment (renumber
                     // 2026-12-01; org convergence 2026-12-04;
                     // 全部 restored the same day): 全部 10 /

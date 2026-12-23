@@ -2339,6 +2339,7 @@ impl App {
             Page::Index => ("20", "wall"),
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Wall => ("10", "wall"),
+                SrFrame::History(_) => ("12.5", "history"),
                 SrFrame::Deck(_) => ("10", "detail"),
             },
             Page::Home => ("90", "page"),

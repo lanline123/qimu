@@ -152,6 +152,7 @@ impl App {
             }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(_) => true,
+                SrFrame::History(_) => false,
                 SrFrame::Wall => !self.showroom.targets().is_empty(),
             },
             Page::Products => match self.products.stack.top() {
@@ -236,6 +237,7 @@ impl App {
                         ask.decks.push(id);
                     }
                 }
+                SrFrame::History(_) => {}
                 SrFrame::Wall => {
                     for id in self.showroom.targets() {
                         if let Some(item) = self.review_find_showroom_item(&id) {

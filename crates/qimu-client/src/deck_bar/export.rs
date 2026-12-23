@@ -398,6 +398,9 @@ impl App {
     /// longer renders keep their selection order at the tail
     /// (the sequencing bar_view_target's wall arms use).
     pub(crate) fn wall_export_decks(&self) -> Vec<Value> {
+        if let SrFrame::History(page) = self.showroom.stack.top() {
+            return page.selection().cloned().into_iter().collect();
+        }
         let targets = self.showroom.targets();
         if targets.is_empty() {
             return Vec::new();

@@ -316,7 +316,8 @@ impl App {
         } else if self.page == Page::Showroom {
             let item = match self.showroom.stack.top() {
                 SrFrame::Deck(d) => Some(d.item.clone()),
-                _ => self.showroom.selected_card.as_ref().and_then(|id| {
+                SrFrame::History(page) => page.selection().cloned(),
+                SrFrame::Wall => self.showroom.selected_card.as_ref().and_then(|id| {
                     self.local_showroom
                         .iter()
                         .find(|row| s(row, "id") == *id)
@@ -398,7 +399,8 @@ impl App {
         } else if on_showroom {
             let item = match self.showroom.stack.top() {
                 SrFrame::Deck(d) => Some(d.item.clone()),
-                _ => self.showroom.selected_card.as_ref().and_then(|id| {
+                SrFrame::History(page) => page.selection().cloned(),
+                SrFrame::Wall => self.showroom.selected_card.as_ref().and_then(|id| {
                     self.local_showroom
                         .iter()
                         .find(|row| s(row, "id") == *id)

@@ -25,19 +25,15 @@ impl App {
                         DeckView::Thumbnails => {}
                     }
                 }
-                SrFrame::Deck(_) | SrFrame::Wall => {
+                SrFrame::Deck(_) | SrFrame::Wall | SrFrame::History(_) => {
                     self.deck_page_pending = None;
                 }
-                _ => {}
             }
         }
-        if matches!(self.showroom.stack.top(), SrFrame::Wall) {
-            if self.showroom.releases.is_some() {
-                self.release_browser(ui);
-            } else {
-                self.showroom_wall(ui);
-            }
-            return;
+        match self.showroom.stack.top() {
+            SrFrame::Wall => return self.showroom_wall(ui),
+            SrFrame::History(_) => return self.release_browser(ui),
+            SrFrame::Deck(_) => {}
         }
         // #406 (user ruling 2026-12-01): the deck's
         // single-page preview is the content-side light,
@@ -117,8 +113,8 @@ impl App {
                 // prompt's affirmative opens the history,
                 // cancelling leaves this frame and its
                 // working order untouched); a clean deck
-                // opens the history directly, which pops
-                // this frame to the wall.
+                // returns to the existing history frame or
+                // opens one above the original wall.
                 let dirty = deck_reorder_changed(&deck);
                 self.showroom.stack.replace_top(SrFrame::Deck(deck));
                 if dirty {

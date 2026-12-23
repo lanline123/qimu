@@ -4,9 +4,34 @@ pub(crate) struct ReleaseBrowser {
     pub(crate) show: String,
     pub(crate) title: String,
     pub(crate) rows: Vec<Value>,
+    pub(crate) selected: Option<String>,
+    scroll_y: f32,
     search: String,
     rename: Option<(String, String)>,
     remove: Option<String>,
+}
+
+impl ReleaseBrowser {
+    pub(crate) fn selection(&self) -> Option<&Value> {
+        let id = self.selected.as_deref()?;
+        self.rows.iter().find(|row| s(row, "id") == id)
+    }
+
+    pub(crate) fn request_delete(&mut self, id: &str) {
+        if self.rename.is_none() && self.remove.is_none() {
+            self.remove = self.selection()
+                .filter(|row| s(row, "id") == id)
+                .map(|row| s(row, "release_id"));
+        }
+    }
+
+    fn refresh_rows(&mut self, fresh: Self) {
+        self.title = fresh.title;
+        self.rows = fresh.rows;
+        if self.selection().is_none() {
+            self.selected = None;
+        }
+    }
 }
 
 impl App {
@@ -31,13 +56,14 @@ impl App {
     }
 
     pub(crate) fn reload_release_browser(&mut self) {
-        if let Some(old) = self.showroom.releases.take() {
-            if let Ok(mut fresh) = self.load_releases(&old.show) {
-                fresh.search = old.search;
-                self.showroom.releases = Some(fresh);
-            }
+        let Some(old) = self.showroom.release_page() else { return };
+        let Ok(fresh) = self.load_releases(&old.show) else { return };
+        if let Some(SrFrame::History(page)) = self.showroom.stack.frames.iter_mut()
+            .find(|f| matches!(f, SrFrame::History(_))) {
+            page.refresh_rows(fresh);
         }
     }
+
     fn load_releases(&self, show: &str) -> Result<ReleaseBrowser, String> {
         let local = self.local.as_ref().ok_or_else(|| tr("本地库未打开").to_string())?;
         let lang = self.pref_lang();
@@ -71,6 +97,8 @@ impl App {
             show: show.into(),
             title: item.title,
             rows,
+            selected: None,
+            scroll_y: 0.0,
             search: String::new(),
             rename: None,
             remove: None,
@@ -78,35 +106,38 @@ impl App {
     }
 
     pub(crate) fn close_release_browser(&mut self) {
-        if let Some(page) = self.showroom.releases.as_mut() {
+        if let SrFrame::History(page) = self.showroom.stack.top_mut() {
             if page.rename.take().is_some() || page.remove.take().is_some() {
                 return;
             }
-            self.showroom.selected_card = Some(page.show.clone());
-            self.showroom.multi.clear();
-            self.showroom.releases = None;
+            self.showroom.stack.pop();
         }
     }
 
     pub(crate) fn release_browser(&mut self, ui: &mut egui::Ui) {
-        let Some(mut page) = self.showroom.releases.take() else {
-            return;
+        // Own the frame during rendering, just like a deck. The wall's
+        // selection, folder, filter and scroll position remain untouched.
+        let Some(SrFrame::History(mut page)) = self.showroom.stack.frames.pop() else {
+            unreachable!("history dispatch requires a history frame");
         };
-        self.showroom.frame_rects.clear();
+        let wall_rects = std::mem::take(&mut self.showroom.frame_rects);
         let heading = craft_i18n::fmt(tr("{title} / 历史版本"), &[("title", &page.title)]);
         let mut action = None;
         let mut open = None;
-        let selected = self.showroom.selected_card.clone();
         let mut pick = None;
-        egui::ScrollArea::vertical()
+        let scroll = egui::ScrollArea::vertical()
+            .vertical_scroll_offset(page.scroll_y)
             .id_salt(("release-grid", &page.show))
             .show(ui, |ui| {
                 let wall_w = ui.available_width();
                 group_header(ui, &heading, None, 0, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut page.search)
+                        if ui.add(egui::TextEdit::singleline(&mut page.search)
                             .hint_text(tr("搜索版本"))
-                            .desired_width(ui.available_width().min(180.0)));
+                            .desired_width(ui.available_width().min(180.0))).changed() {
+                            page.selected = None;
+                            ui.scroll_to_cursor(Some(egui::Align::TOP));
+                        }
                     });
                 });
                 let query = page.search.trim().to_lowercase();
@@ -134,7 +165,7 @@ impl App {
                     };
                     let (cover, fallback) =
                         crate::showroom_walls::local_row_cover(row, &lang).unwrap_or_default();
-                    let marked = selected.as_ref() == Some(&id);
+                    let marked = page.selected.as_ref() == Some(&id);
                     let tags = CardTags {
                         pages: showroom_card_pages(row).filter(|n| *n > 0),
                         missing: fallback,
@@ -203,9 +234,10 @@ impl App {
                     });
                 });
             });
+        self.showroom.frame_rects = wall_rects;
+        page.scroll_y = scroll.state.clamped_offset().y;
         if let Some(id) = pick {
-            self.showroom.selected_card = Some(id);
-            self.showroom.multi.clear();
+            page.selected = Some(id);
         }
         if let Some((id, mut name)) = page.rename.take() {
             let mut close = false;
@@ -289,22 +321,17 @@ impl App {
                         } else {
                             tr("该版本的快捷方式已存在")
                         }.into();
-                        self.showroom.releases = Some(page);
+                        self.showroom.stack.push(SrFrame::History(page));
                         return;
                     }
                     if let Some(index) = index {
+                        self.showroom.stack.push(SrFrame::History(page));
                         self.navigate_to(Page::Index);
                         self.canonical_action_select_index(index);
                         return;
                     }
-                    if op == "删除" {
-                        self.showroom.selected_card = None;
-                    }
                     match self.load_releases(&page.show) {
-                        Ok(mut fresh) => {
-                            fresh.search = page.search;
-                            page = fresh;
-                        }
+                        Ok(fresh) => page.refresh_rows(fresh),
                         Err(e) => {
                             self.msg = e;
                             return;
@@ -314,9 +341,9 @@ impl App {
                 Err(e) => self.msg = e,
             }
         }
-        self.showroom.releases = Some(page);
+        self.showroom.stack.push(SrFrame::History(page));
         if let Some(row) = open {
-            self.open_showroom_deck(&row)
+            self.push_showroom_deck(&row)
         }
     }
 }
@@ -324,12 +351,17 @@ impl App {
 impl App {
     pub(crate) fn open_release_history(&mut self, id: &str) {
         let id = id.split('@').next().unwrap_or_default();
+        if let Some(depth) = self.showroom.stack.frames.iter().position(
+            |frame| matches!(frame, SrFrame::History(page) if page.show == id)
+        ) {
+            self.showroom.stack.pop_to(depth);
+            self.reload_release_browser();
+            return;
+        }
         match self.load_releases(id) {
             Ok(page) => {
-                self.showroom.selected_card = None;
-                self.showroom.multi.clear();
-                self.showroom.releases = Some(page);
                 self.showroom.stack.pop_to(0);
+                self.showroom.stack.push(SrFrame::History(page));
             }
             Err(e) => self.msg = e,
         }
@@ -495,5 +527,53 @@ impl App {
         } else if let Some((vid, pos, lang)) = self.showroom.cover_pages.get(id).cloned() {
             self.paint_std_cover_at(ui, rect, &vid, pos, Some(&lang), None, 1.0, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    fn history() -> ReleaseBrowser {
+        ReleaseBrowser {
+            show: "show".into(),
+            title: "Demo".into(),
+            rows: vec![json!({"id":"show@release_1","release_id":"release_1"})],
+            selected: None,
+            search: String::new(),
+            scroll_y: 0.0,
+            rename: None,
+            remove: None,
+        }
+    }
+
+    #[test]
+    fn history_owns_its_selection_and_restores_the_library() {
+        let mut state = ShowroomState::default();
+        state.selected_card = Some("first".into());
+        state.multi = vec!["first".into(), "second".into()];
+        state.wall_search = "demo".into();
+        state.library_anchor = Some("folder".into());
+        state.stack.push(SrFrame::History(history()));
+        assert!(state.targets().is_empty());
+        assert!(state.active_card().is_none());
+        let SrFrame::History(page) = state.stack.top_mut() else { unreachable!() };
+        page.selected = Some("show@release_1".into());
+        page.scroll_y = 144.0;
+        page.search = "v1".into();
+        page.refresh_rows(history());
+        assert_eq!(page.scroll_y, 144.0);
+        assert_eq!(page.search, "v1");
+        page.request_delete("first");
+        assert!(page.remove.is_none());
+        page.request_delete("show@release_1");
+        assert_eq!(page.remove.as_deref(), Some("release_1"));
+        assert_eq!(state.targets(), ["show@release_1"]);
+        assert_eq!(state.active_card(), Some("show@release_1"));
+        state.stack.pop();
+        assert_eq!(state.targets(), ["first", "second"]);
+        assert_eq!(state.active_card(), Some("first"));
+        assert_eq!(state.wall_search, "demo");
+        assert_eq!(state.library_anchor.as_deref(), Some("folder"));
     }
 }

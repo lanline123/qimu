@@ -105,7 +105,7 @@ impl App {
             }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Wall if self.showroom.zone == "library" => PasteFace::ShowroomMine,
-                SrFrame::Wall => PasteFace::ShowroomOther,
+                SrFrame::Wall | SrFrame::History(_) => PasteFace::ShowroomOther,
                 SrFrame::Deck(_) => PasteFace::ShowroomDetail,
             },
             Page::Products => match self.products.stack.top() {
@@ -757,7 +757,7 @@ impl App {
                         (s(&st.item, "id"), page, st.view_lang.is_none())
                     })
                 }),
-                SrFrame::Wall => None,
+                SrFrame::Wall | SrFrame::History(_) => None,
             };
             return match deck {
                 Some((item_id, page, allow_cut)) => {
@@ -1012,7 +1012,7 @@ impl App {
                 st.selected_page,
                 deck_display_pages(st),
             ),
-            SrFrame::Wall => return,
+            SrFrame::Wall | SrFrame::History(_) => return,
         };
         if switched {
             self.page_ref.on_paste_outcome(PasteOutcome::Failed);

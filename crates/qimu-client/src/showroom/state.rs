@@ -56,7 +56,6 @@ pub(crate) struct ShowroomState {
     pub(crate) covers: std::collections::HashMap<String,Option<egui::TextureHandle>>,
     pub(crate) cover_pages: std::collections::HashMap<String,(String,usize,String)>,
     pub(crate) missing_release: Option<(String,Vec<(usize,String,String,bool)>)>,
-    pub(crate) releases: Option<ReleaseBrowser>,
     pub(crate) zone: String, // all | org | library | inbox | groups
     /// One-shot landing correction for the org zone (org
     /// slice convergence, 2026-12-04): the state is born on
@@ -246,7 +245,6 @@ impl Default for ShowroomState {
             org_tree_closed: std::collections::HashSet::new(),
             cover_picker:None,covers:Default::default(),cover_pages:Default::default(),
             missing_release:None,
-            releases: None,
             selected_card: None,
             multi: Vec::new(),
             frame_rects: Vec::new(),
@@ -263,7 +261,26 @@ impl ShowroomState {
     /// multi set when non-empty, else the anchor as a
     /// one-element set.
     pub(crate) fn targets(&self) -> Vec<String> {
-        effective_selection(&self.selected_card, &self.multi)
+        match self.stack.top() {
+            SrFrame::History(page) => page.selected.iter().cloned().collect(),
+            SrFrame::Wall => effective_selection(&self.selected_card, &self.multi),
+            SrFrame::Deck(_) => Vec::new(),
+        }
+    }
+
+    pub(crate) fn active_card(&self) -> Option<&str> {
+        match self.stack.top() {
+            SrFrame::History(page) => page.selected.as_deref(),
+            SrFrame::Wall => self.selected_card.as_deref(),
+            SrFrame::Deck(_) => None,
+        }
+    }
+
+    pub(crate) fn release_page(&self) -> Option<&ReleaseBrowser> {
+        self.stack.frames.iter().rev().find_map(|frame| match frame {
+            SrFrame::History(page) => Some(page),
+            _ => None,
+        })
     }
 
     /// One card click under the shared selection model.
@@ -275,6 +292,7 @@ impl ShowroomState {
 /// One frame of the showroom drill stack (design §4).
 pub(crate) enum SrFrame {
     Wall,
+    History(ReleaseBrowser),
     Deck(DeckState),
 }
 

@@ -598,7 +598,7 @@ impl App {
                                 }
                             })
                         }),
-                        SrFrame::Wall => None,
+                        SrFrame::Wall | SrFrame::History(_) => None,
                     }
                 })
                 .or_else(|| {
@@ -652,7 +652,9 @@ impl App {
         // ungroup target that fed the bar's clipboard slots
         // retired with those slots, line R4.)
         let plaza_item: Option<Value> =
-            if self.page == Page::Showroom
+            if self.page == Page::Showroom && matches!(self.showroom.stack.top(), SrFrame::History(_)) {
+                self.showroom.active_card().and_then(|id| self.find_showroom_item(id))
+            } else if self.page == Page::Showroom && matches!(self.showroom.stack.top(), SrFrame::Wall)
                 && (self.showroom.zone == "org" || self.showroom.zone == "all")
             {
                 self.showroom.selected_card.as_ref().and_then(|id| {
@@ -791,8 +793,7 @@ impl App {
             }
         } else if self.page == Page::Showroom {
             self.showroom
-                .selected_card
-                .as_deref()
+                .active_card()
                 .and_then(|id| self.find_showroom_item(id))
                 .map(crate::share_dialogs::ShareSubject::Item)
         } else if self.page == Page::Index {
@@ -1341,7 +1342,7 @@ impl App {
         // Line I-2: the detail-index export context was the
         // legacy detail's; the canonical face exports in-face.
         let wall_items: Vec<WallExportItem> = if self.page == Page::Showroom
-            && matches!(self.showroom.stack.top(), SrFrame::Wall)
+            && matches!(self.showroom.stack.top(), SrFrame::Wall | SrFrame::History(_))
         {
             self.wall_export_decks()
                 .into_iter()
@@ -1885,9 +1886,15 @@ impl App {
                 self.content.module_multi.clear();
                 self.content.module_selected_id = None;
             }
-            if matches!(self.showroom.stack.top(), SrFrame::Wall) {
-                self.showroom.selected_card = None;
-                self.showroom.multi.clear();
+            if self.page == Page::Showroom {
+                match self.showroom.stack.top_mut() {
+                    SrFrame::History(page) => page.selected = None,
+                    SrFrame::Wall => {
+                        self.showroom.selected_card = None;
+                        self.showroom.multi.clear();
+                    }
+                    _ => {}
+                }
             }
             // The canonical index wall's anchor (line WC):
             // the wall selection is the face's own field —

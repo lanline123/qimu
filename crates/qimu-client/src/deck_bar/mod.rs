@@ -165,8 +165,7 @@ impl App {
         } else if self.page == Page::Showroom {
             let anchor_target = self
                 .showroom
-                .selected_card
-                .as_deref()
+                .active_card()
                 .and_then(|id| self.find_showroom_item(id))
                 .map(|item| {
                     let pages = self
@@ -179,7 +178,7 @@ impl App {
                         from: 0,
                     }
                 });
-            if !self.showroom.multi.is_empty() {
+            if matches!(self.showroom.stack.top(), SrFrame::Wall) && !self.showroom.multi.is_empty() {
                 // Multi-select play (user ruling
                 // 2026-11-30): the picked decks play as one
                 // temporary page sequence in click order.
@@ -231,8 +230,7 @@ impl App {
                 // target built from the record's own
                 // resolved pages.
                 self.showroom
-                    .selected_card
-                    .as_deref()
+                    .active_card()
                     .and_then(|id| {
                         self.sr_resolve_item(id).map(|item| (id.to_string(), item))
                     })
@@ -470,7 +468,7 @@ impl App {
                     } else if self.page == Page::Showroom {
                         // Showroom wall multi set (same
                         // 2026-11-30 model extension).
-                        if matches!(self.showroom.stack.top(), SrFrame::Wall)
+                        if matches!(self.showroom.stack.top(), SrFrame::Wall | SrFrame::History(_))
                             && !self.showroom.targets().is_empty()
                         {
                             Some(format!(

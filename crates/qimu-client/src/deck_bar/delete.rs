@@ -243,6 +243,9 @@ impl App {
                         }
                     }
                     let id = s(&st.item, "id");
+                    if self.showroom.release_page().is_some() && id.contains('@') {
+                        return Vec::new();
+                    }
                     if id.is_empty() {
                         Vec::new()
                     } else {
@@ -253,6 +256,11 @@ impl App {
                         }]
                     }
                 }
+                SrFrame::History(page) => page.selection().map(|row| DelTarget {
+                    kind: "release",
+                    id: s(row, "id"),
+                    label: s(row, "release_tag"),
+                }).into_iter().collect(),
                 SrFrame::Wall => {
                     // The effective set (the shared selection
                     // model): every picked card resolves its
@@ -857,6 +865,12 @@ impl App {
     }
 
     pub(crate) fn deckbar_delete_selection(&mut self, targets: Vec<DelTarget>) {
+        if let Some(target) = targets.iter().find(|t| t.kind == "release") {
+            if let SrFrame::History(page) = self.showroom.stack.top_mut() {
+                page.request_delete(&target.id);
+            }
+            return;
+        }
         // Organization decks refuse batch deletion whole
         // (user ruling 2026-12-20, keeping the Codex guard):
         // a batch naming any non-local showroom deck deletes
@@ -1351,14 +1365,8 @@ impl App {
                     // The history browser of a just-trashed
                     // show must not resurface over the wall
                     // with rows whose every action now fails.
-                    let base = t.id.split('@').next().unwrap_or(&t.id);
-                    if !t.id.contains('@') && self
-                        .showroom
-                        .releases
-                        .as_ref()
-                        .is_some_and(|page| page.show == base)
-                    {
-                        self.showroom.releases = None;
+                    if self.showroom.release_page().is_some_and(|page| page.show == t.id) {
+                        self.showroom.stack.pop_to(0);
                     }
                 }
                 _ => {}
