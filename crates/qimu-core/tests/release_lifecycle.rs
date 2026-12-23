@@ -1,0 +1,190 @@
+mod common;
+use common::{deck_bytes, temp_root};
+use qimu_core::store::Store;
+use rusqlite::Connection;
+
+fn seed(label: &str) -> (std::path::PathBuf, Store, String, String) {
+    let root = temp_root(label);
+    let mut s = Store::open(&root).unwrap();
+    let deck = deck_bytes(&["第一页"], None);
+    let opened = s.open_module_import(&deck, Some("zh"), "原稿").unwrap();
+    let landed = s
+        .commit_module_import_new_modules(&opened, &opened.plan, &deck, "原稿", "grp-a", "")
+        .unwrap();
+    let index = s
+        .build_import_auto_index(&landed, "原稿.pptx", "主索引", "tester", "grp-a", "")
+        .index_id
+        .unwrap();
+    let commit = s
+        .get_module_index_branch_head(&index, "main")
+        .unwrap()
+        .unwrap();
+    (root, s, index, commit)
+}
+
+#[test]
+fn shared_release_survives_workspace_then_collects_with_last_owner() {
+    let (root, mut s, index, first) = seed("release-detach");
+    s.publish_index_commit(&index, &first, None, Some("v2.9.0"))
+        .unwrap();
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    assert_eq!(
+        s.publish_local_release(&index, "main", &first, "tester")
+            .unwrap(),
+        show
+    );
+    assert_eq!(s.list_module_indexes().unwrap().len(), 1);
+    let tag = s.showroom_release_history(&show).unwrap().remove(0);
+    assert_eq!(tag.tag, "v2.9.0");
+    s.rename_release_tag(&tag.id, "旧版").unwrap();
+    assert_eq!(
+        s.module_index_commit_graph(&index).unwrap()["commits"][0]["tag"],
+        "旧版"
+    );
+    let entries = s.read_module_index_entries(&first).unwrap();
+    let next = s
+        .commit_module_index_entries(&index, "main", "tester", "第二版", &entries)
+        .unwrap();
+    s.publish_index_commit(&index, &next, None, Some("v2.10.0"))
+        .unwrap();
+    assert_eq!(
+        s.publish_local_release(&index, "main", &next, "tester")
+            .unwrap(),
+        show
+    );
+    assert_eq!(
+        s.publish_local_release(&index, "main", &first, "tester")
+            .unwrap(),
+        show
+    );
+    let history = s.showroom_release_history(&show).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].tag, "v2.10.0");
+    assert_eq!(
+        s.get_showroom(&show)
+            .unwrap()
+            .unwrap()
+            .canon_commit_id
+            .as_deref(),
+        Some(next.as_str())
+    );
+    let draft = s
+        .commit_module_index_entries(&index, "main", "tester", "未发布", &entries)
+        .unwrap();
+    s.publish_index_commit(&index, &draft, None, Some("v3.0.0"))
+        .unwrap();
+    s.delete_module_index(&index).unwrap();
+    assert_eq!(
+        s.read_canon_presentation(&tag.id, Some(&first), None)
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    s.rename_release_tag(&tag.id, "恢复时可见").unwrap();
+    s.restore_module_index(&index).unwrap();
+    assert!(s.module_index_commit_graph(&index).unwrap()["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["tag"] == "恢复时可见"));
+    let bin = s
+        .trash_add("showroom", &show, "标题", "", "tester")
+        .unwrap();
+    s.delete_module_index(&index).unwrap();
+    s.purge_module_index(&index).unwrap();
+    drop(s);
+    let s = Store::open(&root).unwrap();
+    assert!(s.get_module_index(&index).unwrap().is_none());
+    assert!(s.get_module_index_commit(&draft).unwrap().is_none());
+    s.trash_restore(&bin.id).unwrap();
+    assert_eq!(s.showroom_release_history(&show).unwrap().len(), 2);
+    assert_eq!(
+        s.read_canon_presentation(&tag.id, Some(&first), None)
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert!(s
+        .build_module_index_submission_package(&tag.id, Some(&first))
+        .is_ok());
+    assert!(s
+        .read_canon_presentation(&tag.id, Some(&next), None)
+        .is_err());
+    let bin = s
+        .trash_add("showroom", &show, "标题", "", "tester")
+        .unwrap();
+    s.trash_purge(&bin.id).unwrap();
+    assert!(s.get_module_index_commit(&first).unwrap().is_none());
+    assert!(s.get_module_index_commit(&next).unwrap().is_none());
+    assert!(s
+        .get_module_version(&entries[0].version_id)
+        .unwrap()
+        .is_some());
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn purge_show_first_keeps_index_and_branches_separate() {
+    let (root, mut s, index, first) = seed("release-show-first");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    assert_eq!(s.showroom_release_history(&show).unwrap()[0].tag, "v1.0.0");
+    s.fork_module_index_commit(&index, "dev", &first).unwrap();
+    let dev = s
+        .publish_local_release(&index, "dev", &first, "tester")
+        .unwrap();
+    assert_ne!(show, dev);
+    let bin = s
+        .trash_add("showroom", &show, "标题", "", "tester")
+        .unwrap();
+    s.trash_purge(&bin.id).unwrap();
+    assert_eq!(
+        s.module_index_commit_graph(&index).unwrap()["commits"][0]["tag"],
+        "v1.0.0"
+    );
+    s.delete_module_index(&index).unwrap();
+    s.purge_module_index(&index).unwrap();
+    assert!(s.get_module_index_commit(&first).unwrap().is_some());
+    let bin = s.trash_add("showroom", &dev, "标题", "", "tester").unwrap();
+    s.trash_purge(&bin.id).unwrap();
+    assert!(s.get_module_index_commit(&first).unwrap().is_none());
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn old_tag_schema_migrates_without_changing_entries_or_names() {
+    let (root, s, index, first) = seed("release-old");
+    drop(s);
+    let db = Connection::open(root.join("qimu.db")).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF;
+        DROP TABLE showroom_releases;
+        DROP TABLE module_index_release_tags;
+        CREATE TABLE old_commits(id TEXT PRIMARY KEY,index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+          branch TEXT NOT NULL,parent_commit_id TEXT,author TEXT NOT NULL,message TEXT NOT NULL,created_ms INTEGER NOT NULL);
+        INSERT INTO old_commits SELECT * FROM module_index_commits;
+        DROP TABLE module_index_commits;
+        ALTER TABLE old_commits RENAME TO module_index_commits;
+        CREATE TABLE module_index_release_tags(commit_id TEXT PRIMARY KEY REFERENCES module_index_commits(id) ON DELETE CASCADE,
+            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,tag TEXT NOT NULL COLLATE NOCASE,UNIQUE(index_id,tag));").unwrap();
+    db.execute(
+        "INSERT INTO module_index_release_tags VALUES(?1,?2,'历史标签')",
+        [&first, &index],
+    )
+    .unwrap();
+    drop(db);
+    let mut s = Store::open(&root).unwrap();
+    assert_eq!(s.read_module_index_entries(&first).unwrap().len(), 1);
+    let id = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    assert_eq!(s.showroom_release_history(&id).unwrap()[0].tag, "历史标签");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}

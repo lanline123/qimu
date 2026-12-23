@@ -237,9 +237,11 @@ impl Store {
         commit_id: Option<&str>,
         requested_language: Option<&str>,
     ) -> Result<CanonPresentation, String> {
-        let index = self
-            .get_module_index(index_id)?
-            .ok_or_else(|| "演示锚定的索引不存在".to_string())?;
+        let release_title = self.local_release_title(index_id, commit_id)?;
+        let index_name = match &release_title {
+            Some(title) => title.clone(),
+            None => self.get_module_index(index_id)?.ok_or("演示锚定的索引不存在")?.name,
+        };
         let resolved = self.standing_showroom_entries(
             index_id,
             commit_id,
@@ -294,8 +296,8 @@ impl Store {
         }
         Ok(CanonPresentation {
             missing_modules,
-            index_id: index.id,
-            index_name: index.name,
+            index_id: index_id.to_string(),
+            index_name,
             commit_id: commit_id.map(|c| c.to_string()),
             requested_language: requested_language.map(|l| l.to_string()),
             entries,
@@ -570,16 +572,18 @@ impl Store {
         index_id: &str,
         commit_id: Option<&str>,
     ) -> Result<(CanonSubmissionManifest, Vec<(String, Vec<u8>)>), String> {
-        let index = self
-            .get_module_index(index_id)?
-            .ok_or_else(|| "投稿的索引不存在".to_string())?;
+        let release_title = self.local_release_title(index_id, commit_id)?;
+        let index_name = match &release_title {
+            Some(title) => title.clone(),
+            None => self.get_module_index(index_id)?.ok_or("投稿的索引不存在")?.name,
+        };
         // A named commit must still belong to this index,
         // even though a standing pin board overrides it:
         // a foreign commit is a caller bug, not a choice
         // the board silently absorbs.
         if let Some(id) = commit_id {
             self.get_module_index_commit(id)?
-                .filter(|c| c.index_id == index_id)
+                .filter(|c| c.index_id == index_id || release_title.is_some())
                 .ok_or_else(|| "投稿的提交不存在或不属于该索引".to_string())?;
         }
         let (frozen_commit_id, resolved) = match self.list_module_index_pins(index_id)? {
@@ -705,7 +709,7 @@ impl Store {
         }
         let manifest = CanonSubmissionManifest {
             format: 2,
-            index_name: index.name.clone(),
+            index_name,
             commit: crate::store::CanonSubmissionCommit {
                 branch: frozen_commit
                     .as_ref()

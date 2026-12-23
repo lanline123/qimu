@@ -1907,8 +1907,8 @@ impl crate::store::Store {
                     (SELECT COUNT(*) FROM module_index_entries e WHERE e.commit_id=c.id),
                     (SELECT COUNT(*) FROM module_index_entries e WHERE e.commit_id=c.parent_commit_id)
              FROM module_index_commits c LEFT JOIN module_index_merge_parents m ON m.commit_id=c.id
-             LEFT JOIN module_index_release_tags t ON t.commit_id=c.id
-             WHERE c.index_id=?1 ORDER BY c.created_ms DESC,c.rowid DESC LIMIT 5000"
+             LEFT JOIN module_index_release_tags t ON t.commit_id=c.id AND t.branch=c.branch AND t.index_id=c.index_id
+             WHERE c.index_id=?1 AND EXISTS (SELECT 1 FROM module_indexes i WHERE i.id=c.index_id) ORDER BY c.created_ms DESC,c.rowid DESC LIMIT 5000"
         ).map_err(|e| e.to_string())?;
         let commits = stmt.query_map([index_id], |r| Ok(serde_json::json!({
             "id": r.get::<_, String>(0)?, "branch": r.get::<_, String>(1)?,
@@ -1920,7 +1920,7 @@ impl crate::store::Store {
         }))).map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
         let total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM module_index_commits WHERE index_id=?1",
+            "SELECT COUNT(*) FROM module_index_commits WHERE index_id=?1 AND EXISTS (SELECT 1 FROM module_indexes WHERE id=?1)",
             [index_id], |r| r.get(0),
         ).map_err(|e| e.to_string())?;
         Ok(serde_json::json!({
@@ -2133,11 +2133,14 @@ impl crate::store::Store {
             .map_err(|e| e.to_string())?;
         set_index_pins_tx(&tx, index_id, commit_id, &order).map_err(|e| e.to_string())?;
         if let Some(tag) = tag {
-            let added = tx.execute(
-                "INSERT INTO module_index_release_tags(commit_id,index_id,tag) VALUES(?1,?2,?3)
-                 ON CONFLICT DO NOTHING", rusqlite::params![commit_id,index_id,tag],
-            ).map_err(|e| e.to_string())?;
-            if added == 0 { return Err("此提交已有标签，或标签名已被使用".into()); }
+            let commit = self.get_module_index_commit(commit_id)?
+                .filter(|c| c.index_id == index_id).ok_or("提交不属于该索引")?;
+            releases::add_tag(&tx, index_id, &commit.branch, commit_id, Some(tag), false)
+                .map_err(|e| match e {
+                    rusqlite::Error::SqliteFailure(ref err, _) if err.extended_code == 2067 =>
+                        "此提交已有标签，或标签名及版本号已被使用".to_string(),
+                    _ => e.to_string(),
+                })?;
         }
         if let Some(strategy) = strategy {
             set_index_publish_strategy(&tx, index_id, strategy).map_err(|e| e.to_string())?;

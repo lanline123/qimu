@@ -154,18 +154,19 @@ pub(crate) fn delete_index_rows_in_tx(
     index_id: &str,
 ) -> rusqlite::Result<()> {
     ensure_index_unreferenced(tx, index_id)?;
+    // A purged workspace relinquishes its tags. A live or binned
+    // presentation still owns the exact same tag and commit.
     tx.execute(
-        "DELETE FROM module_index_entries WHERE commit_id IN
-         (SELECT id FROM module_index_commits WHERE index_id=?1)",
-        params![index_id],
+        "DELETE FROM module_index_release_tags WHERE index_id=?1 AND NOT EXISTS
+         (SELECT 1 FROM showroom_releases r WHERE r.release_id=module_index_release_tags.id)",
+        [index_id],
     )?;
+    tx.execute("UPDATE module_index_release_tags SET index_id=NULL WHERE index_id=?1", [index_id])?;
+    tx.execute("DELETE FROM module_index_pins WHERE index_id=?1", [index_id])?;
     tx.execute(
-        "DELETE FROM module_index_pins WHERE index_id=?1",
-        params![index_id],
-    )?;
-    tx.execute(
-        "DELETE FROM module_index_commits WHERE index_id=?1",
-        params![index_id],
+        "DELETE FROM module_index_commits WHERE index_id=?1 AND NOT EXISTS
+         (SELECT 1 FROM module_index_release_tags t WHERE t.commit_id=module_index_commits.id)",
+        [index_id],
     )?;
     tx.execute(
         "DELETE FROM module_index_branches WHERE index_id=?1",

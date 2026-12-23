@@ -462,7 +462,9 @@ impl LocalStore {
         lang: &str,
     ) -> Option<Vec<Value>> {
         let store = self.store.lock().unwrap();
-        if store.get_module_index(index_id).ok().flatten().is_none() {
+        if store.get_module_index(index_id).ok().flatten().is_none()
+            && store.local_release_title(index_id, commit_id).ok().flatten().is_none()
+        {
             return None;
         }
         let entries = store
@@ -501,7 +503,9 @@ impl LocalStore {
         commit_id: Option<&str>,
     ) -> Option<Vec<String>> {
         let store = self.store.lock().unwrap();
-        if store.get_module_index(index_id).ok().flatten().is_none() {
+        if store.get_module_index(index_id).ok().flatten().is_none()
+            && store.local_release_title(index_id, commit_id).ok().flatten().is_none()
+        {
             return None;
         }
         // (stored version id, follow-latest?) per anchored
@@ -869,46 +873,29 @@ impl LocalStore {
         store.create_draft_from_org_cache(version_id)
     }
 
-    /// Fix one index THIS library holds down as a local
-    /// presentation (line YH — the local-fix road): core
-    /// freezes the index at its current resolution into a
-    /// fresh local index of frozen entries
-    /// (`land_module_index_frozen_copy`), and the product
-    /// stands up as a local showroom item through the same
-    /// composition every local copy uses
-    /// (`save_canonical_showroom_copy`, pin board frozen
-    /// over the new index's head), named after the source
-    /// index. The source index is never written. Purely
-    /// local: nothing on this road leaves the machine.
-    /// Returns the created row in exactly the shape
-    /// `list_local_showroom` feeds the wall.
+    /// Publish the selected commit by reference. Each branch retains a
+    /// single local showroom item and a history of shared releases.
     pub fn fix_index_as_local_presentation(
         &self, index_id: &str, branch: &str, history: Option<&str>, published: bool,
     ) -> Result<Value, String> {
-        let (new_index_id, title) = {
-            let store = self.store.lock().unwrap();
-            let index = store
-                .get_module_index(index_id)?
-                .ok_or_else(|| "本地库中没有这个索引".to_string())?;
-            let title = index.name.clone();
-            let selected = if published {
-                store.list_module_index_pins(index_id)?.ok_or_else(|| tr("尚未发布").to_string())?;
-                None
+        let item_id = {
+            let mut store = self.store.lock().unwrap();
+            let (selected, source_branch) = if published {
+                let pins = store.list_module_index_pins(index_id)?.ok_or_else(|| tr("尚未发布").to_string())?;
+                let source = store.get_module_index_commit(&pins.commit_id)?.ok_or("发布提交不存在")?;
+                (pins.commit_id, source.branch)
             } else if let Some(commit_id) = history {
-                Some(commit_id.to_string())
+                let source = store.get_module_index_commit(commit_id)?.ok_or("历史提交不存在")?;
+                (commit_id.to_string(), source.branch)
             } else {
-                Some(store.get_module_index_branch_head(index_id, branch)?
-                    .ok_or_else(|| tr("当前分支还没有已保存的版本").to_string())?)
+                (store.get_module_index_branch_head(index_id, branch)?
+                    .ok_or_else(|| tr("当前分支还没有已保存的版本").to_string())?, branch.to_string())
             };
-            let landing = store.land_module_index_frozen_copy(
-                index_id,
-                selected.as_deref(),
-                &self.default_group_id,
-                &self.owner.display_name,
-            )?;
-            (landing.index_id, title)
+            store.publish_local_release(index_id, &source_branch, &selected, &self.owner.id)?
         };
-        self.save_canonical_showroom_copy(&title, "", &new_index_id)
+        self.list_local_showroom(None).into_iter()
+            .find(|v| v["id"].as_str() == Some(item_id.as_str()))
+            .ok_or_else(|| "本地演示列表未找到已发布的演示".into())
     }
 
     /// Whether THIS library holds the named canonical index
@@ -922,6 +909,7 @@ impl LocalStore {
         }
         let store = self.store.lock().unwrap();
         matches!(store.get_module_index(index_id), Ok(Some(_)))
+            || store.has_local_release(index_id).unwrap_or(false)
     }
 
     /// Land a fetched presentation bundle into THIS

@@ -111,8 +111,34 @@ pub(crate) fn check_schema(conn: &Connection, allow_empty: bool) -> rusqlite::Re
 
 pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
     check_schema(conn, true)?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
+    // SQLite cannot drop just the cascading FK. Keep the child tables
+    // intact while rebuilding their parent, and always restore enforcement.
+    let migrate: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('module_index_commits')
+         WHERE \"table\"='module_indexes')", [], |r| r.get(0))?;
+    conn.pragma_update(None, "foreign_keys", !migrate)?;
+    let result = install_transaction(conn, migrate);
+    conn.pragma_update(None, "foreign_keys", true)?;
+    result
+}
+
+fn install_transaction(conn: &Connection, migrate: bool) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
+    if migrate {
+        conn.execute_batch(
+            "ALTER TABLE module_index_release_tags RENAME TO previous_release_tags;
+             CREATE TABLE independent_commits (
+                id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL,
+                parent_commit_id TEXT, author TEXT NOT NULL, message TEXT NOT NULL,
+                created_ms INTEGER NOT NULL
+             );
+             INSERT INTO independent_commits
+                SELECT id,index_id,branch,parent_commit_id,author,message,created_ms
+                FROM module_index_commits;
+             DROP TABLE module_index_commits;
+             ALTER TABLE independent_commits RENAME TO module_index_commits;"
+        )?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS module_model_meta (
             key TEXT PRIMARY KEY,
@@ -472,7 +498,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE TABLE IF NOT EXISTS module_index_commits (
             id TEXT PRIMARY KEY,
-            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+            index_id TEXT NOT NULL,
             branch TEXT NOT NULL,
             parent_commit_id TEXT,
             author TEXT NOT NULL,
@@ -480,11 +506,22 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             created_ms INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS module_index_release_tags (
-            commit_id TEXT PRIMARY KEY REFERENCES module_index_commits(id) ON DELETE CASCADE,
-            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+            id TEXT PRIMARY KEY,
+            commit_id TEXT NOT NULL REFERENCES module_index_commits(id) ON DELETE RESTRICT,
+            index_id TEXT REFERENCES module_indexes(id) ON DELETE SET NULL,
+            branch TEXT NOT NULL,
             tag TEXT NOT NULL COLLATE NOCASE,
-            UNIQUE(index_id, tag)
+            major INTEGER NOT NULL, minor INTEGER NOT NULL, patch INTEGER NOT NULL,
+            UNIQUE(commit_id,branch),
+            UNIQUE(index_id,branch,tag),
+            UNIQUE(index_id,branch,major,minor,patch)
          );
+         CREATE TABLE IF NOT EXISTS showroom_releases (
+            showroom_id TEXT NOT NULL,
+            release_id TEXT NOT NULL REFERENCES module_index_release_tags(id) ON DELETE RESTRICT,
+            PRIMARY KEY(showroom_id,release_id)
+         );
+         CREATE INDEX IF NOT EXISTS showroom_release_owners ON showroom_releases(release_id);
          CREATE TABLE IF NOT EXISTS module_index_merge_parents (
             commit_id TEXT PRIMARY KEY REFERENCES module_index_commits(id) ON DELETE CASCADE,
             source_commit_id TEXT NOT NULL REFERENCES module_index_commits(id) ON DELETE CASCADE
@@ -673,6 +710,16 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          "
     )?;
     conn.execute_batch(FROZEN_MANIFEST_DDL)?;
+    if migrate {
+        releases::migrate_tags(conn)?;
+        conn.execute_batch("DROP TABLE previous_release_tags")?;
+        for table in ["module_index_entries", "module_index_merge_parents", "module_index_release_tags"] {
+            if conn.prepare("SELECT 1 FROM pragma_foreign_key_check(?1) LIMIT 1")?
+                .exists([table])? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+    }
     // Additive column guard (batch_id, see the ledger DDL
     // above): a stored library whose occurrences table
     // predates the column grows it here, in the same

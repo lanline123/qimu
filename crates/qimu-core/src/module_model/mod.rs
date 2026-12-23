@@ -30,6 +30,8 @@ mod index;
 mod commits;
 mod branch_merge;
 mod pending;
+mod releases;
+pub use releases::ReleaseTag;
 mod index_read;
 mod page_order;
 pub use page_order::*;

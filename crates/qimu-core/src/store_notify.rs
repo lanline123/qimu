@@ -1863,6 +1863,23 @@ impl Store {
                     params![oid],
                 )
                 .map_err(db_err)?;
+                let releases = tx.prepare(
+                    "SELECT release_id FROM showroom_releases WHERE showroom_id=?1"
+                ).map_err(db_err)?.query_map([oid], |r| r.get::<_,String>(0))
+                    .map_err(db_err)?.collect::<Result<Vec<_>,_>>().map_err(db_err)?;
+                tx.execute("DELETE FROM showroom_releases WHERE showroom_id=?1", [oid]).map_err(db_err)?;
+                for release in releases {
+                    let commit: Option<String> = tx.query_row(
+                        "DELETE FROM module_index_release_tags WHERE id=?1 AND index_id IS NULL
+                         AND NOT EXISTS(SELECT 1 FROM showroom_releases WHERE release_id=?1)
+                         RETURNING commit_id", [&release], |r| r.get(0),
+                    ).optional().map_err(db_err)?;
+                    if let Some(commit) = commit {
+                        tx.execute("DELETE FROM module_index_commits WHERE id=?1 AND NOT EXISTS
+                            (SELECT 1 FROM module_index_release_tags WHERE commit_id=?1)", [&commit])
+                            .map_err(db_err)?;
+                    }
+                }
                 tx.execute("DELETE FROM showroom WHERE id = ?1", params![oid])
                     .map_err(db_err)?;
             }
