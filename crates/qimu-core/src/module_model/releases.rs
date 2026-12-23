@@ -169,6 +169,20 @@ impl Store {
             }
             _ => return Err("请选择分支或历史提交".into()),
         };
+        // An empty commit has no arrangement to keep as a
+        // history version: tagging it would burn a number
+        // on a version that can never publish (the publish
+        // door refuses empty), so refuse here by name.
+        let entries: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM module_index_entries WHERE commit_id=?1",
+                [&commit],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        if entries == 0 {
+            return Err("索引为空，不能打 Tag".into());
+        }
         let label = label.map(str::trim);
         if label.is_some_and(|s| {
             s.is_empty() || s.chars().count() > 32 || s.chars().any(char::is_control)

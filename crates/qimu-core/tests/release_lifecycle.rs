@@ -196,6 +196,30 @@ fn tag_only_leaves_pins_and_showroom_untouched() {
     assert_eq!(tag.commit_id, first);
     assert_eq!(tag.tag, "v1.0.0");
     assert!(s.tag_index_commit(&index, None, Some(&first), None).is_err());
+    // A taken name on another commit refuses friendly,
+    // never a raw UNIQUE error, and burns no number.
+    let entries = s.read_module_index_entries(&first).unwrap();
+    let next = s
+        .commit_module_index_entries(&index, "main", "tester", "第二版", &entries)
+        .unwrap();
+    let err = s
+        .tag_index_commit(&index, None, Some(&next), Some("V1.0.0"))
+        .unwrap_err();
+    assert!(err.contains("已使用"), "{err}");
+    assert!(!err.contains("UNIQUE"), "{err}");
+    assert_eq!(
+        s.tag_index_commit(&index, None, Some(&next), None).unwrap().tag,
+        "v1.0.1"
+    );
+    // An empty index has no arrangement to keep: tagging
+    // refuses instead of burning v1.0.0 on a version that
+    // could never publish.
+    let empty = s.create_module_index("空索引").unwrap();
+    assert!(s.tag_index_commit(&empty, Some("main"), None, None).is_err());
+    s.commit_module_index_entries(&index, "main", "tester", "清空", &[])
+        .unwrap();
+    let err = s.tag_index_commit(&index, Some("main"), None, None).unwrap_err();
+    assert!(err.contains("索引为空"), "{err}");
     assert!(s.list_module_index_pins(&index).unwrap().is_none());
     assert!(s.list_showroom(None).unwrap().is_empty());
     let show = s.publish_local_release(&index, "main", &first, "tester").unwrap();
