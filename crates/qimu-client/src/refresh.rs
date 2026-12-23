@@ -726,6 +726,9 @@ impl App {
     /// here; the canonical walls read their own lists per
     /// frame).
     pub(super) fn refresh_local(&mut self) {
+        self.showroom.cover_pages.clear();
+        self.showroom.covers.clear();
+        self.showroom.missing_release=None;
         // A local re-read sweep follows writes the changed()
         // seats may not have named (background import/translate
         // completions drain through here): the reference

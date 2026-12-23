@@ -873,7 +873,22 @@ impl App {
         if self.org_online() {
             nodes.push(CardMenuNode::item(3, tr("撤回分享")));
         }
+        if !s(e,"release_number").is_empty(){
+            nodes.push(CardMenuNode::item(40,"历史版本"));
+            nodes.push(CardMenuNode::item(41,"选择封面页面"));
+            nodes.push(CardMenuNode::item(42,"上传封面图片"));
+            nodes.push(CardMenuNode::item(43,"恢复默认封面"));
+            nodes.push(CardMenuNode::item(44,"恢复默认名称"));
+        }
         match card_context_menu(&signals.response, 160.0, &nodes) {
+            Some(40)=>self.open_release_history(&lid),
+            Some(41)=>self.pick_release_cover(e),
+            Some(42)=>self.upload_release_cover(&lid),
+            Some(43)=>self.save_release_cover(&lid,None,None),
+            Some(44)=>{
+                let result=self.local.as_ref().map(|l|l.store.lock().unwrap().reset_showroom_title(&lid));
+                if let Some(Err(e))=result{self.msg=e}else{self.refresh_local()}
+            }
             Some(n @ (10 | 11)) => {
                 let folder = self.library_folder_of(&lid);
                 let group_ids: Vec<String> = self

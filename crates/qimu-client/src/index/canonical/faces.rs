@@ -69,10 +69,15 @@ impl App {
             // tag's branch decides, not the branch that
             // created the commit (a fork head tagged from
             // dev is dev history even though main wrote it).
-            let commits: Vec<_> = graph_rows.iter()
+            let mut commits: Vec<_> = graph_rows.iter()
                 .filter_map(|row| Some((row,
                     super::commit_graph::release_tag_for(row, &branch)?)))
                 .collect();
+            let version = |row:&Value| -> [i64;3] {
+                let Some(t)=row["tags"].as_array().and_then(|a|a.iter().find(|t|t["branch"]==branch)) else{return [0;3]};
+                std::array::from_fn(|i|t["number"][i].as_i64().unwrap_or_default())
+            };
+            commits.sort_by_key(|(row,_)|std::cmp::Reverse(version(row)));
             if graph["truncated"] == true {
                 ui.weak("仅展示最近 5000 条提交中的标签版本。");
             }
@@ -292,6 +297,22 @@ impl App {
                                         ui.id().with(("canon_history_card", commit_id)),
                                         egui::Sense::click(),
                                     );
+                                    let draft=ui.id().with(("edit-index-tag",commit_id));
+                                    resp.context_menu(|ui|{
+                                        let mut name=ui.data(|d|d.get_temp::<String>(draft)).unwrap_or_else(||(*caption).to_string());
+                                        ui.add(egui::TextEdit::singleline(&mut name).char_limit(32));
+                                        ui.data_mut(|d|d.insert_temp(draft,name.clone()));
+                                        let change=ui.button("重命名 Tag").clicked();
+                                        let delete=ui.button("移除 Tag（保留演示版本）").clicked();
+                                        if change||delete{
+                                            let body=json!({"branch":branch,"commit_id":commit_id,"label":name,"remove":delete});
+                                            match self.call_work("POST",&format!("/v1/module-indexes/{index_id}/tags/manage"),Some(body)){
+                                                Ok(_)=>{ui.data_mut(|d|{d.remove::<String>(draft);d.insert_temp(refresh_key,true);});self.refresh_local();}
+                                                Err(e)=>self.msg=e
+                                            }
+                                            ui.close();
+                                        }
+                                    });
                                     if resp.clicked() {
                                         actions.push(CanonicalAction::OpenHistory(
                                             commit_id.clone(),

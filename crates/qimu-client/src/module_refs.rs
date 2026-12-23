@@ -108,27 +108,28 @@ impl App {
     }
 
     pub(crate) fn confirm_skip(&mut self, names: &[String], pages: usize) -> bool {
-        if names.is_empty() { return true; }
-        if pages == 0 {
-            self.say(tr("没有可放映的页面，请恢复或替换缺失模块").to_string());
-            return false;
+        if pages==0 {self.say(tr("没有可放映的页面，请恢复或替换缺失模块").to_string());return false}
+        if !names.is_empty(){self.msg=format!("放映已跳过 {} 个不可用模块",names.len())}
+        true
+    }
+
+    pub(crate) fn confirm_partial_export(&mut self,id:&str,show:bool)->bool{
+        let names=if show && id.contains('@'){
+            let Some(row)=self.find_showroom_item(id) else{return false};
+            let Some(pres)=self.canon_item_presentation(&row) else{return false};
+            pres.missing_modules
+        }else{self.missing_names(id,show)};
+        if names.is_empty(){return true}
+        if show{
+            if let Some(item)=self.find_showroom_item(id){
+                if self.canon_item_presentation(&item).is_some_and(|p|p.page_count()==0){
+                    self.msg="没有可导出的页面".into();return false
+                }
+            }
         }
-        let skip = tr("跳过并放映").to_string();
-        let result = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title(tr("放映前检查"))
-            .set_description(format!(
-                "{}\n{}\n\n{}\n{}",
-                craft_i18n::fmt(tr("缺失 {n} 个模块"),
-                    &[("n", &names.len().to_string())]),
-                names.join("、"),
-                craft_i18n::fmt(tr("跳过这些模块，继续放映其余 {pages} 页？"),
-                    &[("pages", &pages.to_string())]),
-                tr("取消后可在索引中恢复、替换或移除引用。")))
-            .set_buttons(rfd::MessageButtons::OkCancelCustom(skip.clone(), tr("取消").into()))
-            .show();
-        matches!(result, rfd::MessageDialogResult::Ok)
-            || matches!(result, rfd::MessageDialogResult::Custom(ref label) if *label == skip)
+        rfd::MessageDialog::new().set_title("导出前检查")
+            .set_description(format!("以下模块不可用：{}。跳过并导出其余内容？",names.join("、")))
+            .set_buttons(rfd::MessageButtons::OkCancel).show()==rfd::MessageDialogResult::Ok
     }
 
     pub(crate) fn restore_missing_module(&mut self, id: &str) {

@@ -173,6 +173,12 @@ pub(super) fn dispatch(
             ("DELETE", ["v1", "module-indexes", index_id]) => delete_module_indexes_by_index_id(local, index_id),
             ("POST", ["v1", "module-indexes", index_id, "restore"]) => post_module_indexes_by_index_id_restore(local, index_id),
             ("POST", ["v1", "module-indexes", index_id, "purge"]) => post_module_indexes_by_index_id_purge(local, index_id),
+            ("POST", ["v1", "module-indexes", index_id, "tags","manage"]) => {
+                let store=local.store.lock().unwrap();
+                if store.get_module_index(index_id)?.is_none(){return Err(UNHANDLED.to_string())}
+                store.manage_index_release(index_id,body)?;
+                Ok(json!({"ok":true}))
+            }
             ("POST", ["v1", "module-indexes", index_id, "tags"]) => {
                 let mut store = local.store.lock().unwrap();
                 if store.get_module_index(index_id)?.is_none() {

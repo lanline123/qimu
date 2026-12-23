@@ -1447,6 +1447,9 @@ impl App {
         // The blank-click hit test's content set: every
         // card the wall built this frame, selectable or
         // not (showroom_wall clears the list per frame).
+        if ui.is_rect_visible(resp.inner) && presentation.is_none(){
+            self.paint_release_cover(ui,item_id,resp.inner);
+        }
         self.showroom.frame_rects.push(resp.response.rect);
         resp.inner
     }

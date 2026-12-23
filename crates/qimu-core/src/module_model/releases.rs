@@ -258,6 +258,17 @@ impl Store {
         commit_id: &str,
         owner: &str,
     ) -> Result<String, String> {
+        self.publish_local_release_checked(index_id, branch, commit_id, owner, false)
+    }
+
+    pub fn publish_local_release_checked(
+        &mut self,
+        index_id: &str,
+        branch: &str,
+        commit_id: &str,
+        owner: &str,
+        allow_missing: bool,
+    ) -> Result<String, String> {
         let tx = self.conn.unchecked_transaction().map_err(db)?;
         let index = self
             .get_module_index(index_id)?
@@ -280,7 +291,7 @@ impl Store {
         // the surviving entries would present a partial deck
         // as the published release.
         let (playable, missing) = self.playable_entries(entries)?;
-        if !missing.is_empty() {
+        if !allow_missing && !missing.is_empty() {
             return Err(format!(
                 "存在缺失模块，不能发布到演示：{}。请先修复缺失模块",
                 missing.join("、")
@@ -566,12 +577,18 @@ impl Store {
             .map_err(db)
     }
 
-    pub fn detach_index_tag(&self, index: &str, commit: &str) -> Result<(), String> {
+    pub fn detach_index_tag(&self, index: &str, commit: &str, branch: &str) -> Result<(), String> {
         let tx = self.conn.unchecked_transaction().map_err(db)?;
         ensure_index_active(&tx, index).map_err(db)?;
-        let id:String=tx.query_row("UPDATE module_index_release_tags SET index_id=NULL
-            WHERE index_id=?1 AND commit_id=?2 AND branch=(SELECT branch FROM module_index_commits WHERE id=?2)
-            RETURNING id",params![index,commit],|r|r.get(0)).map_err(db)?;
+        let id: String = tx
+            .query_row(
+                "UPDATE module_index_release_tags SET index_id=NULL
+            WHERE index_id=?1 AND commit_id=?2 AND branch=?3
+            RETURNING id",
+                params![index, commit, branch],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
         self.collect_detached_release(&id)?;
         tx.commit().map_err(db)
     }
@@ -623,11 +640,11 @@ impl Store {
             parent = Some(
                 match all
                     .iter()
-                    .find(|f| f.scope == "showroom" && f.parent_id == parent && f.name == name)
+                    .find(|f| f.scope == "library" && f.parent_id == parent && f.name == name)
                 {
                     Some(f) => f.id.clone(),
                     None => {
-                        self.create_folder(name, parent.as_deref(), "showroom", None)?
+                        self.create_folder(name, parent.as_deref(), "library", None)?
                             .id
                     }
                 },
@@ -731,7 +748,10 @@ impl Store {
 }
 
 impl Store {
-    pub fn missing_release_entries(&self,release:&str)->Result<Vec<(usize,String,String,bool)>,String>{
+    pub fn missing_release_entries(
+        &self,
+        release: &str,
+    ) -> Result<Vec<(usize, String, String, bool)>, String> {
         let mut stmt=self.conn.prepare("SELECT e.position,e.module_id,coalesce(m.name,n.name,e.module_id),x.module_id IS NOT NULL
             FROM module_index_release_tags t JOIN module_index_entries e ON e.commit_id=t.commit_id
             LEFT JOIN modules m ON m.id=e.module_id LEFT JOIN purged_module_names n ON n.module_id=e.module_id
@@ -740,75 +760,213 @@ impl Store {
               AND v.kind='formal' AND NOT EXISTS(SELECT 1 FROM module_version_trash z WHERE z.version_id=v.id)
               AND NOT EXISTS(SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)))
             ORDER BY e.position").map_err(db)?;
-        let result=stmt.query_map([release],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(db)?
-            .collect::<Result<Vec<_>,_>>().map_err(db)?;
+        let result = stmt
+            .query_map([release], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db)?;
         Ok(result)
     }
 
-    pub fn repair_release_entry(&self,release:&str,commit:&str,pos:usize,replacements:&[ModuleIndexEntry])->Result<String,String>{
-        let tx=self.conn.unchecked_transaction().map_err(db)?;
-        if !self.missing_release_entries(release)?.iter().any(|r|r.0==pos) {return Err("该位置已恢复或已修改".into())}
-        let now=crate::auth::now_ms();
-        let next=crate::auth::new_id("ic");
+    pub fn repair_release_entry(
+        &self,
+        release: &str,
+        commit: &str,
+        pos: usize,
+        replacements: &[ModuleIndexEntry],
+    ) -> Result<String, String> {
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        if !self
+            .missing_release_entries(release)?
+            .iter()
+            .any(|r| r.0 == pos)
+        {
+            return Err("该位置已恢复或已修改".into());
+        }
+        let now = crate::auth::now_ms();
+        let next = crate::auth::new_id("ic");
         if tx.execute("INSERT INTO module_index_commits SELECT ?1,c.index_id,t.branch,c.id,'system','修复缺失模块',?2
             FROM module_index_commits c JOIN module_index_release_tags t ON t.commit_id=c.id WHERE t.id=?3 AND c.id=?4",
             params![next,now,release,commit]).map_err(db)?!=1{return Err("版本已更新，请重新打开".into())}
         tx.execute("INSERT INTO module_index_entries SELECT ?1,CASE WHEN position>?2 THEN position+?3 ELSE position END,
             module_id,version_id,language,policy_json,entry_json FROM module_index_entries WHERE commit_id=?4 AND position<>?2",
             params![next,pos,replacements.len() as i64-1,commit]).map_err(db)?;
-        for (offset,row) in replacements.iter().enumerate(){
-            let v=self.get_module_version(&row.version_id)?.filter(|v|v.trashed_ms.is_none()&&v.kind==VersionKind::Formal).ok_or("请选择可用的正式版")?;
-            let payload=serde_json::json!({"module_id":v.module_id,"version_id":v.id,"entry_id":crate::auth::new_id("entry"),"language":row.language});
-            tx.execute("INSERT INTO module_index_entries VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![next,pos+offset,v.module_id,v.id,row.language,row.policy_json,payload.to_string()]).map_err(db)?;
+        for (offset, row) in replacements.iter().enumerate() {
+            let v = self
+                .get_module_version(&row.version_id)?
+                .filter(|v| v.trashed_ms.is_none() && v.kind == VersionKind::Formal)
+                .ok_or("请选择可用的正式版")?;
+            let payload = serde_json::json!({"module_id":v.module_id,"version_id":v.id,"entry_id":crate::auth::new_id("entry"),"language":row.language});
+            tx.execute(
+                "INSERT INTO module_index_entries VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    next,
+                    pos + offset,
+                    v.module_id,
+                    v.id,
+                    row.language,
+                    row.policy_json,
+                    payload.to_string()
+                ],
+            )
+            .map_err(db)?;
         }
-        tx.execute("INSERT INTO release_repair_log VALUES(?1,?2,?3)",params![release,commit,now]).map_err(db)?;
-        tx.execute("UPDATE module_index_release_tags SET commit_id=?2 WHERE id=?1",params![release,next]).map_err(db)?;
-        tx.execute("UPDATE showroom SET canon_commit_id=?2 WHERE canon_index_id=?1",params![release,next]).map_err(db)?;
+        tx.execute(
+            "INSERT INTO release_repair_log VALUES(?1,?2,?3)",
+            params![release, commit, now],
+        )
+        .map_err(db)?;
+        tx.execute(
+            "UPDATE module_index_release_tags SET commit_id=?2 WHERE id=?1",
+            params![release, next],
+        )
+        .map_err(db)?;
+        tx.execute(
+            "UPDATE showroom SET canon_commit_id=?2 WHERE canon_index_id=?1",
+            params![release, next],
+        )
+        .map_err(db)?;
         tx.commit().map_err(db)?;
         Ok(next)
     }
 }
 
 impl Store {
-    fn local_share_stamp(&self,id:&str)->String{
-        let Some(item)=self.get_showroom(id).ok().flatten() else{return String::new()};
-        let facts=self.share_source_fingerprint("showroom",id);
-        crate::store::sha256_hex(format!("{:?}{}{}",item.canon_commit_id,item.title,facts).as_bytes())
+    fn local_share_stamp(&self, id: &str) -> String {
+        let Some(item) = self.get_showroom(id).ok().flatten() else {
+            return String::new();
+        };
+        let facts = self.share_source_fingerprint("showroom", id);
+        crate::store::sha256_hex(
+            format!("{:?}{}{}", item.canon_commit_id, item.title, facts).as_bytes(),
+        )
     }
 
-    pub fn track_show_link(&self,hash:&str,server:&str,owner:&str,id:&str,expires:i64)->Result<(),String>{
-        let (show,release)=id.split_once('@').map_or((id,None),|(s,r)|(s,Some(r)));
-        if owner.is_empty() || !self.conn.prepare("SELECT 1 FROM showroom_releases WHERE showroom_id=?1").map_err(db)?
-            .exists([show]).map_err(db)?{return Ok(())}
-        let stamp=self.local_share_stamp(id);
+    pub fn track_show_link(
+        &self,
+        hash: &str,
+        server: &str,
+        owner: &str,
+        id: &str,
+        expires: i64,
+    ) -> Result<(), String> {
+        let (show, release) = id.split_once('@').map_or((id, None), |(s, r)| (s, Some(r)));
+        if owner.is_empty()
+            || !self
+                .conn
+                .prepare("SELECT 1 FROM showroom_releases WHERE showroom_id=?1")
+                .map_err(db)?
+                .exists([show])
+                .map_err(db)?
+        {
+            return Ok(());
+        }
+        let stamp = self.local_share_stamp(id);
         self.conn.execute("INSERT OR REPLACE INTO local_show_links(hash,server,owner,show_id,release_id,stamp,expires_ms)
             VALUES(?1,?2,?3,?4,?5,?6,?7)",params![hash,server,owner,show,release,stamp,expires]).map_err(db)?;
         Ok(())
     }
 
-    pub fn pending_show_links(&self,server:&str,owner:&str)->Result<Vec<(String,String,String,bool)>,String>{
-        self.conn.execute("DELETE FROM local_show_links WHERE expires_ms>0 AND expires_ms<=?1",[crate::auth::now_ms()]).map_err(db)?;
+    pub fn pending_show_links(
+        &self,
+        server: &str,
+        owner: &str,
+    ) -> Result<Vec<(String, String, String, bool)>, String> {
+        self.conn
+            .execute(
+                "DELETE FROM local_show_links WHERE expires_ms>0 AND expires_ms<=?1",
+                [crate::auth::now_ms()],
+            )
+            .map_err(db)?;
         let mut stmt=self.conn.prepare("SELECT hash,show_id||coalesce('@'||release_id,''),stamp,revoked FROM local_show_links
             WHERE server=?1 AND owner=?2 ORDER BY revoked DESC").map_err(db)?;
-        let mut rows=stmt.query(params![server,owner]).map_err(db)?;
-        let mut updates=Vec::new();
-        let mut stamps=std::collections::HashMap::new();
-        while let Some(row)=rows.next().map_err(db)? {
-            let id:String=row.get(1).map_err(db)?;
-            let revoked:bool=row.get(3).map_err(db)?;
-            let stamp=if revoked{String::new()}else{
-                stamps.entry(id.clone()).or_insert_with(||self.local_share_stamp(&id)).clone()
+        let mut rows = stmt.query(params![server, owner]).map_err(db)?;
+        let mut updates = Vec::new();
+        let mut stamps = std::collections::HashMap::new();
+        while let Some(row) = rows.next().map_err(db)? {
+            let id: String = row.get(1).map_err(db)?;
+            let revoked: bool = row.get(3).map_err(db)?;
+            let stamp = if revoked {
+                String::new()
+            } else {
+                stamps
+                    .entry(id.clone())
+                    .or_insert_with(|| self.local_share_stamp(&id))
+                    .clone()
             };
-            if revoked || (!stamp.is_empty() && stamp!=row.get::<_,String>(2).map_err(db)?){
-                updates.push((row.get(0).map_err(db)?,id,stamp,revoked))
+            if revoked || (!stamp.is_empty() && stamp != row.get::<_, String>(2).map_err(db)?) {
+                updates.push((row.get(0).map_err(db)?, id, stamp, revoked))
             }
         }
         Ok(updates)
     }
-    pub fn ack_show_link(&self,hash:&str,stamp:&str,gone:bool)->Result<(),String>{
-        if gone{self.conn.execute("DELETE FROM local_show_links WHERE hash=?1",[hash]).map_err(db)?;}
-        else{self.conn.execute("UPDATE local_show_links SET stamp=?2 WHERE hash=?1 AND revoked=0",params![hash,stamp]).map_err(db)?;}
+    pub fn ack_show_link(&self, hash: &str, stamp: &str, gone: bool) -> Result<(), String> {
+        if gone {
+            self.conn
+                .execute("DELETE FROM local_show_links WHERE hash=?1", [hash])
+                .map_err(db)?;
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE local_show_links SET stamp=?2 WHERE hash=?1 AND revoked=0",
+                    params![hash, stamp],
+                )
+                .map_err(db)?;
+        }
         Ok(())
+    }
+}
+
+impl Store {
+    pub fn set_showroom_cover(
+        &self,
+        id: &str,
+        page: Option<&str>,
+        image: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if image.is_some_and(|i| i.len() > 10 * 1024 * 1024) || image.is_some() && page.is_some() {
+            return Err("封面图片不得超过 10 MB".into());
+        }
+        self.get_showroom(id)?.ok_or("演示不存在")?;
+        self.conn.execute("INSERT INTO release_preferences(showroom_id,cover_page_id,cover_image)
+            VALUES(?1,?2,?3) ON CONFLICT(showroom_id) DO UPDATE SET cover_page_id=excluded.cover_page_id,
+            cover_image=excluded.cover_image",params![id,page,image]).map_err(db)?;
+        Ok(())
+    }
+
+    pub fn showroom_cover_choice(
+        &self,
+        id: &str,
+    ) -> Result<(Option<String>, Option<Vec<u8>>), String> {
+        self.conn
+            .query_row(
+                "SELECT cover_page_id,cover_image FROM release_preferences WHERE showroom_id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map(|v| v.unwrap_or_default())
+            .map_err(db)
+    }
+}
+
+impl Store {
+    pub fn manage_index_release(
+        &self,
+        index: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), String> {
+        let branch = body["branch"].as_str().ok_or("缺少分支")?;
+        let commit = body["commit_id"].as_str().ok_or("缺少提交")?;
+        let t = self
+            .release_tag_for(index, branch, commit)?
+            .ok_or("标签已移除")?;
+        if body["remove"] == true {
+            self.detach_index_tag(index, commit, branch)
+        } else {
+            self.rename_release_tag(&t.id, body["label"].as_str().ok_or("缺少名称")?)
+        }
     }
 }

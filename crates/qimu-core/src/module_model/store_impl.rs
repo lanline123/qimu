@@ -1913,16 +1913,16 @@ impl crate::store::Store {
         // readers: the commit's own branch first, then any
         // other branch in name order.
         let mut tag_stmt = self.conn.prepare(
-            "SELECT commit_id,branch,tag FROM module_index_release_tags
+            "SELECT commit_id,branch,tag,major,minor,patch,id FROM module_index_release_tags
              WHERE index_id=?1 ORDER BY branch,tag",
         ).map_err(|e| e.to_string())?;
-        let mut tags_by_commit: std::collections::HashMap<String, Vec<(String, String)>> =
+        let mut tags_by_commit: std::collections::HashMap<String, Vec<(String,String,[i64;3],String)>> =
             std::collections::HashMap::new();
         for row in tag_stmt.query_map([index_id], |r| Ok((
-            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,[r.get(3)?,r.get(4)?,r.get(5)?],r.get(6)?,
         ))).map_err(|e| e.to_string())? {
-            let (commit_id, branch, tag) = row.map_err(|e| e.to_string())?;
-            tags_by_commit.entry(commit_id).or_default().push((branch, tag));
+            let (commit_id, branch, tag, number, release) = row.map_err(|e| e.to_string())?;
+            tags_by_commit.entry(commit_id).or_default().push((branch,tag,number,release));
         }
         drop(tag_stmt);
         let mut stmt = self.conn.prepare(
@@ -1941,15 +1941,15 @@ impl crate::store::Store {
             .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
             .into_iter().map(|(id, branch, parent, merge_parent, author, message, created_ms, entry_count, previous_count)| {
                 let tags = tags_by_commit.get(&id).cloned().unwrap_or_default();
-                let tag = tags.iter().find(|(b, _)| *b == branch)
-                    .or_else(|| tags.first()).map(|(_, t)| t.clone());
+                let tag = tags.iter().find(|(b, ..)| *b == branch)
+                    .or_else(|| tags.first()).map(|(_, t,..)| t.clone());
                 serde_json::json!({
                     "id": id, "branch": branch,
                     "parent_commit_id": parent,
                     "merge_parent_id": merge_parent,
                     "author": author, "message": message,
                     "created_ms": created_ms, "tag": tag,
-                    "tags": tags.iter().map(|(b, t)| serde_json::json!({"branch": b, "tag": t})).collect::<Vec<_>>(),
+                    "tags": tags.iter().map(|(b,t,n,r)| serde_json::json!({"branch":b,"tag":t,"number":n,"release_id":r})).collect::<Vec<_>>(),
                     "entry_count": entry_count, "previous_count": previous_count,
                 })
             }).collect::<Vec<_>>();

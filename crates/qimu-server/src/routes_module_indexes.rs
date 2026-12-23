@@ -472,6 +472,13 @@ pub(crate) async fn compare_module_index_commits_v2(
     Ok(Json(json!({ "diff": diff })))
 }
 
+pub(crate) async fn manage_release_v2(State(st):State<St>,headers:HeaderMap,Path(id):Path<String>,Json(body):Json<Value>)->Api<Value>{
+    let user=auth(&st,&headers)?;
+    module_index_for_access(&st,&user,&id,"publish")?;
+    st.store.lock().unwrap().manage_index_release(&id,&body).map_err(bad)?;
+    Ok(Json(json!({"ok":true})))
+}
+
 pub(crate) async fn tag_module_index_v2(
     State(st): State<St>,
     headers: HeaderMap,

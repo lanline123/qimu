@@ -350,7 +350,9 @@ pub(crate) async fn create_submission(
             .unwrap_or("")
             .to_string(),
         publish_strategy: qimu_core::module_model::PublishStrategy::parse(
-            req.publish_strategy.as_deref().unwrap_or_default(),
+            if matches!(user.role.as_str(),"super"|"dept_admin") {
+                req.publish_strategy.as_deref().unwrap_or("reviewed")
+            }else{"reviewed"},
         )
         .map_err(bad)?
         .as_str()

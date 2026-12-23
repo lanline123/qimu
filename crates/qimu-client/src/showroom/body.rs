@@ -4,6 +4,7 @@ use super::*;
 
 impl App {
     pub(crate) fn showroom_body(&mut self, ui: &mut egui::Ui) {
+        self.release_cover_picker(ui.ctx());
         // Frame-state take-out, same pattern as content/index.
         // The deck view carries its own header (title + icon
         // actions); no "演示厅" heading above it (James 2026-11-15).

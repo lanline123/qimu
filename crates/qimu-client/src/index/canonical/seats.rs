@@ -508,7 +508,7 @@ impl App {
             folder_id: String::new(),
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
             publish_strategy:
-                qimu_core::module_model::PublishStrategy::Latest.as_str().to_string(),
+                qimu_core::module_model::PublishStrategy::Reviewed.as_str().to_string(),
             intro: String::new(),
             note: String::new(),
             supersedes: String::new(),
@@ -547,7 +547,7 @@ impl App {
             folder_id: String::new(),
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
             publish_strategy:
-                qimu_core::module_model::PublishStrategy::Latest.as_str().to_string(),
+                qimu_core::module_model::PublishStrategy::Reviewed.as_str().to_string(),
             intro: String::new(),
             note: String::new(),
             supersedes: String::new(),
@@ -584,7 +584,7 @@ impl App {
             folder_id: String::new(),
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
             publish_strategy:
-                qimu_core::module_model::PublishStrategy::Latest.as_str().to_string(),
+                qimu_core::module_model::PublishStrategy::Reviewed.as_str().to_string(),
             intro: String::new(),
             note: String::new(),
             supersedes: String::new(),
@@ -1015,6 +1015,11 @@ impl App {
         })
         {
             Some(Ok(row)) => {
+                let show=s(&row,"id");
+                let folder=s(&row,"folder_id");
+                if !folder.is_empty() && !self.local_showroom.iter().any(|item|s(item,"id")==show){
+                    self.set_library_item_folder(&show,&folder);
+                }
                 self.refresh_local();
                 let published = s(&row, "published_tag");
                 let presenting = s(&row, "presenting_tag");

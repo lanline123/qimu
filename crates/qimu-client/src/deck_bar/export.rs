@@ -463,6 +463,11 @@ impl App {
             }
             return;
         }
+        for item in &items{
+            if let WallExportItem::Deck(row)=item{
+                if !self.confirm_partial_export(&s(row,"id"),true){return}
+            }
+        }
         if kind == "pptx" {
             self.begin_pptx_export(PptxExportTarget::WallBatch(items));
         } else {

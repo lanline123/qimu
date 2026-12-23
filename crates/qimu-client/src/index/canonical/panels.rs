@@ -353,6 +353,7 @@ impl App {
             } else {
                 "审核通过后由管理员上架，上架后条目按此范围公开（以状态为准）。"
             });
+            let admin=self.in_admin_identity();
             for (value, title, hint) in [
                 ("org_public", "全公司", "公司全体成员登录后可见，未登录看不到"),
                 ("parent_org", "上级组织", "本人所在部门的上级节点及其子部门"),
@@ -401,6 +402,7 @@ impl App {
                 ("reviewed", "跟随审核版", "新版审核通过后才更新到新版"),
                 ("frozen", "完全冻结", "按发布时实际展示的清单固定，不再变化"),
             ] {
+                if !admin && value!="reviewed"{continue}
                 if ui
                     .selectable_label(
                         submission.publish_strategy == value,

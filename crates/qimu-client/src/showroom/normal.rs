@@ -727,6 +727,7 @@ impl App {
     /// same discipline as the external-open group (user
     /// ruling 2026-11-30).
     pub(crate) fn export_showroom_pptx(&mut self, item: &Value) {
+        if !self.confirm_partial_export(&s(item,"id"),true){return}
         self.begin_pptx_export(crate::deck_bar::PptxExportTarget::Showroom(item.clone()));
     }
 
@@ -770,6 +771,7 @@ impl App {
     /// ShowroomPdfServer finish with the same dialog + write
     /// seats.
     pub(crate) fn export_showroom_pdf(&mut self, item: &Value, form: &str, page: Option<usize>) {
+        if !self.confirm_partial_export(&s(item,"id"),true){return}
         let title = s(item, "title");
         let stem = match (form, page) {
             ("handout", _) => format!("{title}-讲义"),

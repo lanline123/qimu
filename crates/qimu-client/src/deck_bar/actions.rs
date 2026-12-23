@@ -2434,6 +2434,7 @@ impl App {
                     (bytes, format!("所选 {} 个模块", wall.len()))
                 }))
             } else if let Some(index_id) = index {
+                if !self.confirm_partial_export(index_id,false){return true}
                 let indexes = self
                     .call_work("GET", "/v1/module-indexes", None)
                     .ok()

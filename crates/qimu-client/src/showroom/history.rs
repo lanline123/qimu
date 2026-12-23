@@ -30,11 +30,11 @@ impl App {
         }
     }
 
-    pub(crate) fn reload_release_browser(&mut self){
-        if let Some(old)=self.showroom.releases.take() {
-            if let Ok(mut fresh)=self.load_releases(&old.show){
-                fresh.search=old.search;
-                self.showroom.releases=Some(fresh);
+    pub(crate) fn reload_release_browser(&mut self) {
+        if let Some(old) = self.showroom.releases.take() {
+            if let Ok(mut fresh) = self.load_releases(&old.show) {
+                fresh.search = old.search;
+                self.showroom.releases = Some(fresh);
             }
         }
     }
@@ -306,6 +306,182 @@ impl App {
         self.showroom.releases = Some(page);
         if let Some(row) = open {
             self.open_showroom_deck(&row)
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn open_release_history(&mut self, id: &str) {
+        match self.load_releases(id) {
+            Ok(page) => {
+                self.showroom.selected_card = None;
+                self.showroom.multi.clear();
+                self.showroom.releases = Some(page);
+                self.showroom.stack.pop_to(0);
+            }
+            Err(e) => self.msg = e,
+        }
+    }
+
+    pub(crate) fn save_release_cover(
+        &mut self,
+        id: &str,
+        page: Option<&str>,
+        bytes: Option<&[u8]>,
+    ) {
+        if let Some(local) = &self.local {
+            let store = local.store.lock().unwrap();
+            if let Err(e) = store.set_showroom_cover(id, page, bytes) {
+                self.msg = e;
+                return;
+            }
+        }
+        self.showroom.covers.remove(id);
+        self.showroom.cover_pages.remove(id);
+    }
+
+    pub(crate) fn upload_release_cover(&mut self, id: &str) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("封面图片", &["jpg", "jpeg", "png"])
+            .pick_file()
+        else {
+            return;
+        };
+        let result = (|| -> Result<Vec<u8>, String> {
+            if path.metadata().map_err(|e| e.to_string())?.len() > 10 * 1024 * 1024 {
+                return Err("封面图片不得超过 10 MB".into());
+            }
+            let img = image::ImageReader::open(path)
+                .map_err(|e| e.to_string())?
+                .decode()
+                .map_err(|e| e.to_string())?;
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            img.thumbnail(960, 960)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            Ok(bytes.into_inner())
+        })();
+        match result {
+            Ok(bytes) => self.save_release_cover(id, None, Some(&bytes)),
+            Err(e) => self.msg = e,
+        }
+    }
+
+    pub(crate) fn pick_release_cover(&mut self, item: &Value) {
+        if let Some(deck) = self.canon_item_presentation(item) {
+            let mut pages = Vec::new();
+            for e in deck.entries {
+                for p in e.pages {
+                    pages.push((
+                        p.page_id,
+                        e.version_id.clone(),
+                        e.language.clone(),
+                        p.position.max(0) as usize,
+                    ));
+                }
+            }
+            self.showroom.cover_picker = Some((s(item, "id"), pages));
+        }
+    }
+
+    pub(crate) fn release_cover_picker(&mut self, ctx: &egui::Context) {
+        let Some((id, pages)) = self.showroom.cover_picker.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut picked = None;
+        egui::Window::new("选择封面页面")
+            .open(&mut open)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(480.0)
+                    .show(ui, |ui| {
+                        for group in pages.chunks(3) {
+                            ui.horizontal(|ui| {
+                                for (page, version, lang, pos) in group {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(160., 90.),
+                                        egui::Sense::click(),
+                                    );
+                                    self.paint_std_cover_at(
+                                        ui,
+                                        rect,
+                                        version,
+                                        *pos,
+                                        Some(lang),
+                                        None,
+                                        1.0,
+                                        None,
+                                    );
+                                    if resp.clicked() {
+                                        picked = Some(page.clone())
+                                    }
+                                }
+                            });
+                        }
+                    });
+            });
+        if let Some(page) = picked {
+            self.save_release_cover(&id, Some(&page), None)
+        } else if open {
+            self.showroom.cover_picker = Some((id, pages))
+        }
+    }
+
+    pub(crate) fn paint_release_cover(&mut self, ui: &mut egui::Ui, id: &str, rect: egui::Rect) {
+        if !self.showroom.covers.contains_key(id) {
+            let language = self.pref_lang();
+            let Some(local) = self.local.as_ref() else {
+                return;
+            };
+            let Ok(store) = local.store.try_lock() else {
+                return;
+            };
+            let Ok((page, image)) = store.showroom_cover_choice(id) else {
+                return;
+            };
+            if let Some(page) = page {
+                if let Ok(Some(item)) = store.get_showroom(id) {
+                    if let Some(anchor) = item.canon_index_id {
+                        if let Ok(pres) = store.read_canon_presentation(
+                            &anchor,
+                            item.canon_commit_id.as_deref(),
+                            Some(&language),
+                        ) {
+                            for e in pres.entries {
+                                if let Some(p) = e.pages.iter().find(|p| p.page_id == page) {
+                                    self.showroom.cover_pages.insert(
+                                        id.into(),
+                                        (e.version_id, p.position.max(0) as usize, e.language),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            drop(store);
+            let texture = image
+                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                .map(|img| {
+                    let rgba = img.into_rgba8();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        &rgba,
+                    );
+                    ui.ctx()
+                        .load_texture(format!("cover-{id}"), ci, egui::TextureOptions::LINEAR)
+                });
+            self.showroom.covers.insert(id.into(), texture);
+        }
+        if let Some(Some(texture)) = self.showroom.covers.get(id) {
+            let uv = cover_crop_uv(texture.size_vec2().x, texture.size_vec2().y, rect);
+            ui.painter()
+                .image(texture.id(), rect, uv, egui::Color32::WHITE);
+        } else if let Some((vid, pos, lang)) = self.showroom.cover_pages.get(id).cloned() {
+            self.paint_std_cover_at(ui, rect, &vid, pos, Some(&lang), None, 1.0, None);
         }
     }
 }

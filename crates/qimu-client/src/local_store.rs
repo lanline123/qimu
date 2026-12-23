@@ -903,8 +903,20 @@ impl LocalStore {
                 store.get_module_index_branch_head(index_id, branch)?
                     .ok_or_else(|| tr("当前分支还没有已保存的版本").to_string())?
             };
-            let item_id =
-                store.publish_local_release(index_id, branch, &selected, &self.owner.id)?;
+            let (playable,missing)=store.playable_entries(store.read_module_index_entries_resolved(&selected)?)?;
+            if playable.is_empty(){return Err("没有可发布的模块".into())}
+            let confirmed=if missing.is_empty(){false}else{
+                drop(store);
+                let result=rfd::MessageDialog::new().set_title("发布到本机演示")
+                    .set_description(format!("以下模块不可用，将保留占位，放映时跳过：{}。继续发布？",missing.join("、")))
+                    .set_buttons(rfd::MessageButtons::OkCancel).show();
+                if result!=rfd::MessageDialogResult::Ok{return Err("已取消发布".into())}
+                store=self.store.lock().unwrap();
+                let (_,now)=store.playable_entries(store.read_module_index_entries_resolved(&selected)?)?;
+                if now!=missing{return Err("缺失模块已变化，请重新发布".into())}
+                true
+            };
+            let item_id=store.publish_local_release_checked(index_id,branch,&selected,&self.owner.id,confirmed)?;
             // The showroom anchor presents the default
             // release when one is set, else the numerically
             // greatest; re-publishing an old version does

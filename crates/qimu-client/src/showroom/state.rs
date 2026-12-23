@@ -52,6 +52,9 @@ pub(crate) enum OrgTreeSel {
 }
 
 pub(crate) struct ShowroomState {
+    pub(crate) cover_picker: Option<(String,Vec<(String,String,String,usize)>)>,
+    pub(crate) covers: std::collections::HashMap<String,Option<egui::TextureHandle>>,
+    pub(crate) cover_pages: std::collections::HashMap<String,(String,usize,String)>,
     pub(crate) missing_release: Option<(String,Vec<(usize,String,String,bool)>)>,
     pub(crate) releases: Option<ReleaseBrowser>,
     pub(crate) zone: String, // all | org | library | inbox | groups
@@ -241,6 +244,7 @@ impl Default for ShowroomState {
             group_id: None,
             org_tree_sel: None,
             org_tree_closed: std::collections::HashSet::new(),
+            cover_picker:None,covers:Default::default(),cover_pages:Default::default(),
             missing_release:None,
             releases: None,
             selected_card: None,
