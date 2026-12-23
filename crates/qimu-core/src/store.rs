@@ -1215,6 +1215,10 @@ END;
 CREATE TRIGGER IF NOT EXISTS queue_release_revocation BEFORE DELETE ON showroom_releases BEGIN
     UPDATE local_show_links SET revoked=1 WHERE show_id=OLD.showroom_id AND release_id=OLD.release_id;
 END;
+CREATE TRIGGER IF NOT EXISTS revoke_fixed_release_links BEFORE DELETE ON showroom_releases BEGIN
+    DELETE FROM link_shares WHERE source_kind='showroom' AND source_id=(OLD.showroom_id || '@' || OLD.release_id);
+    DELETE FROM shares WHERE item_kind='showroom' AND item_id=(OLD.showroom_id || '@' || OLD.release_id);
+END;
 CREATE TRIGGER IF NOT EXISTS link_share_cleanup AFTER DELETE ON link_shares BEGIN
     DELETE FROM link_share_deliveries WHERE token_hash=OLD.token_hash;
     DELETE FROM link_share_claims WHERE token_hash=OLD.token_hash;

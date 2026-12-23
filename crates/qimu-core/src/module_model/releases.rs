@@ -43,6 +43,27 @@ pub(super) fn add_tag(
     commit: &str,
     label: Option<&str>,
 ) -> rusqlite::Result<ReleaseTag> {
+    // A published tag can outlive its index association. Reattach the
+    // same release so existing default selections and fixed links survive.
+    if let Some(mut retained) = conn
+        .query_row(
+            "SELECT id,commit_id,tag,major,minor,patch FROM module_index_release_tags
+             WHERE index_id IS NULL AND branch=?2 AND commit_id=?3
+             AND EXISTS(SELECT 1 FROM module_index_commits WHERE id=?3 AND index_id=?1)",
+            params![index, branch, commit],
+            read_tag,
+        )
+        .optional()?
+    {
+        if let Some(name) = label {
+            retained.tag = name.to_owned();
+        }
+        conn.execute(
+            "UPDATE module_index_release_tags SET index_id=?1, tag=?2 WHERE id=?3",
+            params![index, retained.tag, retained.id],
+        )?;
+        return Ok(retained);
+    }
     let mut number = match label.and_then(SemVer::parse_lenient) {
         Some(n)
             if n.major <= i64::MAX as u64
@@ -191,7 +212,7 @@ impl Store {
         }
         if let Some(existing) = tx
             .query_row(
-                "SELECT tag FROM module_index_release_tags WHERE commit_id=?1 AND branch=?2",
+                "SELECT tag FROM module_index_release_tags WHERE commit_id=?1 AND branch=?2 AND index_id IS NOT NULL",
                 params![commit, branch],
                 |r| r.get::<_, String>(0),
             )
@@ -336,7 +357,8 @@ impl Store {
                 "SELECT r.showroom_id FROM showroom_releases r
             JOIN module_index_release_tags t ON t.id=r.release_id
             JOIN showroom s ON s.id=r.showroom_id
-            WHERE t.index_id=?1 AND t.branch=?2
+            JOIN module_index_commits c ON c.id=t.commit_id
+            WHERE COALESCE(t.index_id,c.index_id)=?1 AND t.branch=?2
               AND s.submitted_by=?3 AND s.state='live'
             ORDER BY s.created_ms,s.id LIMIT 1",
                 params![index_id, branch, owner],
@@ -367,6 +389,12 @@ impl Store {
             )?
             .id
         };
+        if tx.prepare(
+            "SELECT 1 FROM showroom_releases r JOIN module_index_release_tags t ON t.id=r.release_id
+             WHERE r.showroom_id=?1 AND r.release_id<>?2 AND t.tag=?3",
+        ).map_err(db)?.exists(params![show, release.id, release.tag]).map_err(db)? {
+            return Err("演示中已有同名版本，请先重命名 Tag".into());
+        }
         tx.execute(
             "INSERT INTO showroom_releases(showroom_id,release_id) VALUES(?1,?2)
             ON CONFLICT DO NOTHING",
@@ -666,7 +694,17 @@ impl Store {
             .get_showroom_release(show, release)?
             .ok_or("演示版本不存在")?;
         if !independent {
-            if let Some(id) = self.release_source_index(release)? {
+            // Detaching a tag does not surrender its original commit.
+            // Navigate to the owning workspace while it still exists.
+            let workspace: Option<String> = tx.query_row(
+                "SELECT i.id FROM module_index_release_tags t
+                 JOIN module_index_commits c ON c.id=t.commit_id
+                 JOIN module_indexes i ON i.id=COALESCE(t.index_id,c.index_id)
+                 WHERE t.id=?1",
+                [release],
+                |row| row.get(0),
+            ).optional().map_err(db)?;
+            if let Some(id) = workspace {
                 if is_index_trashed(&tx, &id).map_err(db)? {
                     restore_index(&tx, &id).map_err(db)?;
                 }
@@ -698,8 +736,12 @@ impl Store {
                     return Err("此演示仍有关联索引".into());
                 }
                 let mut commit = t.commit_id;
-                let shared:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM module_index_release_tags WHERE commit_id=?1 AND id<>?2)",
-                    params![commit,t.id],|r|r.get(0)).map_err(db)?;
+                let shared: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM module_index_release_tags WHERE commit_id=?1 AND id<>?2)
+                     OR EXISTS(SELECT 1 FROM module_index_commits c JOIN module_indexes i
+                               ON i.id=c.index_id WHERE c.id=?1)",
+                    params![commit,t.id], |r| r.get(0),
+                ).map_err(db)?;
                 if shared {
                     let copy = crate::auth::new_id("ic");
                     tx.execute("INSERT INTO module_index_commits SELECT ?1,?2,'main',NULL,author,message,created_ms FROM module_index_commits WHERE id=?3",params![copy,id,commit]).map_err(db)?;
