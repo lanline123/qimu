@@ -878,7 +878,7 @@ impl LocalStore {
     pub fn fix_index_as_local_presentation(
         &self, index_id: &str, branch: &str, history: Option<&str>, published: bool,
     ) -> Result<Value, String> {
-        let item_id = {
+        let (item_id, published_tag, presenting_tag) = {
             let mut store = self.store.lock().unwrap();
             // Attribution follows the branch the user is
             // standing on, not the branch that created the
@@ -898,11 +898,31 @@ impl LocalStore {
                 store.get_module_index_branch_head(index_id, branch)?
                     .ok_or_else(|| tr("当前分支还没有已保存的版本").to_string())?
             };
-            store.publish_local_release(index_id, branch, &selected, &self.owner.id)?
+            let item_id =
+                store.publish_local_release(index_id, branch, &selected, &self.owner.id)?;
+            // The showroom anchor always presents the
+            // numerically greatest release, so re-publishing
+            // an old version does not move what the show
+            // presents. The receipt must name both tags or
+            // the success message implies the old version
+            // just became the presentation.
+            let published_tag = store
+                .release_tag_for(index_id, branch, &selected)?
+                .map(|t| t.tag)
+                .unwrap_or_default();
+            let presenting_tag = store
+                .showroom_release_history(&item_id)?
+                .first()
+                .map(|t| t.tag.clone())
+                .unwrap_or_default();
+            (item_id, published_tag, presenting_tag)
         };
-        self.list_local_showroom(None).into_iter()
+        let mut row = self.list_local_showroom(None).into_iter()
             .find(|v| v["id"].as_str() == Some(item_id.as_str()))
-            .ok_or_else(|| "本地演示列表未找到已发布的演示".into())
+            .ok_or_else(|| "本地演示列表未找到已发布的演示".to_string())?;
+        row["published_tag"] = json!(published_tag);
+        row["presenting_tag"] = json!(presenting_tag);
+        Ok(row)
     }
 
     /// Whether THIS library holds the named canonical index

@@ -91,6 +91,8 @@
 	发布到组织演示厅	Publish to organization showroom
 	发布到组织	Publish to organization
 	发布到演示	Publish to presentations
+	已发布到本机演示「{title}」{tag}，在演示厅「我的」· 本地演示	Published to local presentations “{title}” {tag}; find it in the showroom under Mine · Local presentations
+	已发布到本机演示「{title}」：本次发布 {published}，演示当前呈现最新版 {presenting}，在演示厅「我的」· 本地演示	Published to local presentations “{title}”: this publish was {published}; the presentation currently shows the latest version {presenting}; find it in the showroom under Mine · Local presentations
 	投稿	Submit
 	请剪切来源模块，再打开目标模块粘贴	Cut the source module first, then open the target module and paste
 	该模块只有一个版本	This module has only one version

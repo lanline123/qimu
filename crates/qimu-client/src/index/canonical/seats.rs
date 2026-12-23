@@ -1016,10 +1016,18 @@ impl App {
         {
             Some(Ok(row)) => {
                 self.refresh_local();
-                self.msg = format!(
-                    "已固定为本机演示「{}」，在演示厅「我的」· 本地演示",
-                    s(&row, "title")
-                );
+                let published = s(&row, "published_tag");
+                let presenting = s(&row, "presenting_tag");
+                self.msg = if !presenting.is_empty() && presenting != published {
+                    crate::tr("已发布到本机演示「{title}」：本次发布 {published}，演示当前呈现最新版 {presenting}，在演示厅「我的」· 本地演示")
+                        .replace("{title}", &s(&row, "title"))
+                        .replace("{published}", &published)
+                        .replace("{presenting}", &presenting)
+                } else {
+                    crate::tr("已发布到本机演示「{title}」{tag}，在演示厅「我的」· 本地演示")
+                        .replace("{title}", &s(&row, "title"))
+                        .replace("{tag}", &presenting)
+                };
             }
             Some(Err(e)) => {
                 self.msg = format!("固定失败：{e}");

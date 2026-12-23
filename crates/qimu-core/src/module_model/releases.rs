@@ -401,6 +401,25 @@ impl Store {
         Ok(show)
     }
 
+    /// The tag a branch holds on one commit, if any — the
+    /// publish receipt names it beside the presenting tag.
+    pub fn release_tag_for(
+        &self,
+        index_id: &str,
+        branch: &str,
+        commit_id: &str,
+    ) -> Result<Option<ReleaseTag>, String> {
+        self.conn
+            .query_row(
+                "SELECT id,commit_id,tag,major,minor,patch FROM module_index_release_tags
+                 WHERE index_id=?1 AND branch=?2 AND commit_id=?3",
+                params![index_id, branch, commit_id],
+                read_tag,
+            )
+            .optional()
+            .map_err(db)
+    }
+
     pub fn has_local_release(&self, id: &str) -> Result<bool, String> {
         self.conn
             .query_row(
