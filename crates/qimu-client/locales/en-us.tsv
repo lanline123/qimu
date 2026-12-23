@@ -88,8 +88,24 @@
 	申请公开	Apply for public release
 	发布版本	Publish version
 	发起合并	Start merge
-	发布到本机演示	Publish to local presentations
 	发布到组织演示厅	Publish to organization showroom
+	发布到组织	Publish to organization
+	发布到演示	Publish to presentations
+	投稿	Submit
+	请剪切来源模块，再打开目标模块粘贴	Cut the source module first, then open the target module and paste
+	该模块只有一个版本	This module has only one version
+	先选中一个版本	Select a version first
+	先选中一个正式版	Select a formal version first
+	先选中一个模块	Select a module first
+	该演示没有新版内容可发布	This presentation has no new content to publish
+	该演示不在本地库	This presentation is not in the local library
+	先打开一个演示	Open a presentation first
+	发布到组织演示厅：提交审核，审核通过后由管理员上架（以状态为准）	Publish to the organization showroom: submitted for review; an administrator shelves it after approval (status governs)
+	提交当前选中对象的新版本，提交后进入审批	Submit a new version of the selected object; it enters review after submission
+	发布到组织：选择要发布的索引或演示	Publish to organization: choose the index or presentation to publish
+	发布到组织：选择要发布的索引或演示（{reason}）	Publish to organization: choose the index or presentation to publish ({reason})
+	发布到演示：冻结为本机演示，存入「我的」，不出本机	Publish to presentations: freeze as a local presentation in Mine; it never leaves this machine
+	发布到演示：先打开一个索引（冻结为本机演示，不出本机）	Publish to presentations: open an index first (frozen as a local presentation; never leaves this machine)
 	需要至少两个分支	At least two branches are needed
 	打开索引	Open index
 	刷新关系	Refresh lineage

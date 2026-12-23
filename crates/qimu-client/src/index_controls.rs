@@ -210,17 +210,19 @@ impl App {
                 consumed_id: String,
                 others: Vec<(String, String)>,
             },
-            None,
+            None(&'static str),
         }
         let merge_seat = if on_index {
             if self.index.canonical_selected_id.is_some() {
                 MergeSeat::Index
             } else {
-                MergeSeat::None
+                MergeSeat::None(tr("先打开一个索引"))
             }
         } else if self.page == Page::Content {
             match self.content.stack.top() {
-                ContentFrame::Wall(_) => MergeSeat::None,
+                ContentFrame::Wall(_) => {
+                    MergeSeat::None(tr("请剪切来源模块，再打开目标模块粘贴"))
+                }
                 ContentFrame::Unit(st) => match st
                     .canonical
                     .as_ref()
@@ -246,11 +248,12 @@ impl App {
                                 .collect(),
                         }
                     }
-                    _ => MergeSeat::None,
+                    Some(_) => MergeSeat::None(tr("该模块只有一个版本")),
+                    None => MergeSeat::None(tr("先选中一个版本")),
                 },
             }
         } else {
-            MergeSeat::None
+            MergeSeat::None("")
         };
         let merge_active = matches!(&merge_seat, MergeSeat::Index)
             && self.index.canonical_merge.is_some();
@@ -335,7 +338,9 @@ impl App {
         // presents, in the open-first-else-selection read the
         // faces' own seats use — the open or wall-selected
         // index on #20; the #30 wall's selected module; the
-        // #31 face's selected formal version; the open or
+        // #31 face's selected version (formal only — the
+        // packager refuses drafts, and the seat says so
+        // before the dialog ever opens); the open or
         // wall-selected presentation on the showroom wall,
         // which is the item's anchored index and commit,
         // submittable only while THIS library holds that
@@ -347,39 +352,48 @@ impl App {
         let on_content = self.page == Page::Content;
         let on_showroom = self.page == Page::Showroom;
         let on_submit_face = on_index || on_content || on_showroom;
-        let submit_object = if on_index {
-            self.index
-                .canonical_selected_id
-                .clone()
-                .or_else(|| self.index.canonical_wall_selected_id.clone())
-                .map(|index_id| SubmitObject::Index {
-                    index_id,
-                    commit_id: None,
-                })
+        let (submit_object, submit_reason): (Option<SubmitObject>, &'static str) = if on_index {
+            (
+                self.index
+                    .canonical_selected_id
+                    .clone()
+                    .or_else(|| self.index.canonical_wall_selected_id.clone())
+                    .map(|index_id| SubmitObject::Index {
+                        index_id,
+                        commit_id: None,
+                    }),
+                tr("先打开一个索引"),
+            )
         } else if on_content {
             match self.content.stack.top() {
-                ContentFrame::Unit(st) => st.canonical.as_ref().and_then(|cu| {
-                    if !cu.found {
-                        return None;
-                    }
-                    let version = cu.selected()?;
-                    if !version.is_formal() {
-                        return None;
-                    }
-                    Some(SubmitObject::Version {
-                        module_id: st.unit_id.clone(),
-                        version_id: version.id.clone(),
-                        title: format!(
-                            "{} · {}",
-                            s(&cu.module, "name"),
-                            version.number.clone().unwrap_or_default()
-                        ),
-                    })
-                }),
-                ContentFrame::Wall(_) => self.content
-                    .module_selected_id
-                    .clone()
-                    .map(|module_id| SubmitObject::Module { module_id }),
+                ContentFrame::Unit(st) => (
+                    st.canonical.as_ref().and_then(|cu| {
+                        if !cu.found {
+                            return None;
+                        }
+                        let version = cu.selected()?;
+                        if !version.is_formal() {
+                            return None;
+                        }
+                        Some(SubmitObject::Version {
+                            module_id: st.unit_id.clone(),
+                            version_id: version.id.clone(),
+                            title: format!(
+                                "{} · {}",
+                                s(&cu.module, "name"),
+                                version.number.clone().unwrap_or_default()
+                            ),
+                        })
+                    }),
+                    tr("先选中一个正式版"),
+                ),
+                ContentFrame::Wall(_) => (
+                    self.content
+                        .module_selected_id
+                        .clone()
+                        .map(|module_id| SubmitObject::Module { module_id }),
+                    tr("先选中一个模块"),
+                ),
             }
         } else if on_showroom {
             let item = match self.showroom.stack.top() {
@@ -391,22 +405,39 @@ impl App {
                         .cloned()
                 }),
             };
-            item.and_then(|item| {
-                let index_id = s(&item, "canon_index_id");
-                if index_id.is_empty()
-                    || !self.local.as_ref().is_some_and(|l| l.holds_module_index(&index_id))
-                {
-                    return None;
+            match item {
+                Some(item) => {
+                    let index_id = s(&item, "canon_index_id");
+                    if index_id.is_empty() {
+                        (None, tr("该演示没有新版内容可发布"))
+                    } else if !self
+                        .local
+                        .as_ref()
+                        .map(|l| l.holds_module_index(&index_id))
+                        .unwrap_or(false)
+                    {
+                        (None, tr("该演示不在本地库"))
+                    } else {
+                        let commit_id = s(&item, "canon_commit_id");
+                        (
+                            Some(SubmitObject::Index {
+                                index_id,
+                                commit_id: if commit_id.is_empty() {
+                                    None
+                                } else {
+                                    Some(commit_id)
+                                },
+                            }),
+                            "",
+                        )
+                    }
                 }
-                let commit_id = s(&item, "canon_commit_id");
-                Some(SubmitObject::Index {
-                    index_id,
-                    commit_id: (!commit_id.is_empty()).then_some(commit_id),
-                })
-            })
+                None => (None, tr("先打开一个演示")),
+            }
         } else {
-            None
+            (None, "")
         };
+        let submit_ready = submit_object.is_some();
         // The local-fix seat's target (line YN, user ruling
         // 2026-12-07 13:40): the submission seat's INDEX
         // object, read the same open-first-else-selection
@@ -643,17 +674,23 @@ impl App {
                 }
             }
             let mut merge_version_pick: Option<String> = None;
-            let merge = icons.tool(
-                ui,
-                ChromeIcon::Merge,
-                "发起合并",
-                !matches!(&merge_seat, MergeSeat::None),
-                merge_active,
-                true,
-            );
-            match &merge_seat {
+            let merge = match &merge_seat {
+                MergeSeat::None(reason) if !reason.is_empty() => icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Merge,
+                    tr("发起合并"),
+                    reason,
+                    false,
+                    false,
+                    true,
+                ),
+                MergeSeat::None(_) => {
+                    icons.tool(ui, ChromeIcon::Merge, tr("发起合并"), false, false, true)
+                }
                 MergeSeat::Version { others, .. } => {
-                    egui::Popup::menu(&merge).show(|ui| {
+                    let resp =
+                        icons.tool(ui, ChromeIcon::Merge, tr("发起合并"), true, false, true);
+                    egui::Popup::menu(&resp).show(|ui| {
                         ui.set_min_width(180.0);
                         ui.label(tr("将当前版本合并到…"));
                         ui.separator();
@@ -664,11 +701,30 @@ impl App {
                             }
                         }
                     });
+                    resp
                 }
-                MergeSeat::Index if merge.clicked() && self.index.canonical_merge.is_none() => {
-                    self.open_canonical_merge_face();
+                _ => icons.tool(
+                    ui,
+                    ChromeIcon::Merge,
+                    tr("发起合并"),
+                    true,
+                    merge_active,
+                    true,
+                ),
+            }
+            .clicked();
+            if merge {
+                match &merge_seat {
+                    MergeSeat::Index => {
+                        // Already on the merge face: leave
+                        // the picked source / resolutions
+                        // standing.
+                        if self.index.canonical_merge.is_none() {
+                            self.open_canonical_merge_face();
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             if let (Some(subject_id), MergeSeat::Version {
                 unit_id,
@@ -702,12 +758,74 @@ impl App {
             // part of creating, not a precondition for the
             // entry. Off the submission faces it stands
             // down as before; no seat is added or removed.
-            let submit = icons
-                .tool(ui, ChromeIcon::Publish, "发布到组织演示厅", on_submit_face, false, true)
-                .clicked();
-            let fix = icons
-                .tool(ui, ChromeIcon::Fix, "发布到本机演示", fix_ready, false, true)
-                .clicked();
+            let submit_tip = if submit_ready {
+                if on_index || on_showroom {
+                    tr("发布到组织演示厅：提交审核，审核通过后由管理员上架（以状态为准）")
+                } else {
+                    tr("提交当前选中对象的新版本，提交后进入审批")
+                }
+                .to_string()
+            } else if submit_reason.is_empty() {
+                tr("发布到组织：选择要发布的索引或演示").to_string()
+            } else {
+                tr("发布到组织：选择要发布的索引或演示（{reason}）")
+                    .replace("{reason}", submit_reason)
+            };
+            let submit = if on_submit_face {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Publish,
+                    if on_index || on_showroom {
+                        tr("发布到组织")
+                    } else {
+                        tr("投稿")
+                    },
+                    &submit_tip,
+                    true,
+                    false,
+                    true,
+                )
+            } else {
+                icons.tool(ui, ChromeIcon::Publish, tr("投稿"), false, false, true)
+            }
+            .clicked();
+            // The local-fix seat (line YN, user ruling
+            // 2026-12-07 13:40): the local presentation
+            // seat stands beside the organization seat as
+            // a peer icon — same bar, same form, a
+            // different road. Publishing pushes the index
+            // to the organization for review; this one
+            // freezes it into a local presentation in
+            // the local collection and never leaves the
+            // machine, so no org gate stands on it. The
+            // seat moved here from the index-detail header
+            // pill cluster, where line YH first landed it.
+            // Labels are the user's 2026-12-23 ruling:
+            // the adjacent pair reads as the organization
+            // road and the local road, with the long tip
+            // carrying the never-leaves-the-machine part.
+            let fix = if fix_ready || !on_index {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Fix,
+                    tr("发布到演示"),
+                    tr("发布到演示：冻结为本机演示，存入「我的」，不出本机"),
+                    fix_ready,
+                    false,
+                    true,
+                )
+            } else {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Fix,
+                    tr("发布到演示"),
+                    tr("发布到演示：先打开一个索引（冻结为本机演示，不出本机）"),
+                    false,
+                    false,
+                    true,
+                )
+            }
+            .clicked();
             // Language switch (langswitch line B): the
             // Swap button + language menu. The button face
             // never names the current language — the known
