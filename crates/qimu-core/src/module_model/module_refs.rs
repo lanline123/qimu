@@ -32,19 +32,40 @@ impl crate::store::Store {
                 SELECT s.canon_index_id,e.module_id,2,s.id,s.title FROM showroom s
                 JOIN module_index_entries e ON e.commit_id=s.canon_commit_id
                 WHERE NOT EXISTS (SELECT 1 FROM module_index_pins p WHERE p.index_id=s.canon_index_id)
+                  AND NOT EXISTS (SELECT 1 FROM showroom_releases sr WHERE sr.showroom_id=s.id)
+                UNION ALL
+                -- Local showroom (kind 3): canon_index_id is a
+                -- release id, not an index, so the anchor joins
+                -- above never see it. It presents its numerically
+                -- greatest linked release; that release's entries
+                -- are the reference. The index may be trashed or
+                -- purged (index_id NULL) while the show stands --
+                -- dual-holder retention -- so neither the index
+                -- trash filter nor the frozen-manifest filter
+                -- (a pin-board concept the local show bypasses)
+                -- applies to this kind.
+                SELECT coalesce(t.index_id,s.id),e.module_id,3,s.id,s.title FROM showroom s
+                JOIN showroom_releases sr ON sr.showroom_id=s.id
+                JOIN module_index_release_tags t ON t.id=sr.release_id
+                JOIN module_index_entries e ON e.commit_id=t.commit_id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM showroom_releases sr2
+                    JOIN module_index_release_tags t2 ON t2.id=sr2.release_id
+                    WHERE sr2.showroom_id=s.id
+                      AND (t2.major,t2.minor,t2.patch) > (t.major,t.minor,t.patch))
              )
-             SELECT DISTINCT i.id,i.name,r.mid,r.kind,r.sid,r.title,
+             SELECT DISTINCT coalesce(i.id,r.ix),coalesce(i.name,''),r.mid,r.kind,r.sid,r.title,
                     m.id IS NULL OR t.module_id IS NOT NULL,coalesce(m.name,n.name,r.mid),t.module_id IS NOT NULL
-             FROM refs r JOIN module_indexes i ON i.id=r.ix
+             FROM refs r LEFT JOIN module_indexes i ON i.id=r.ix
              LEFT JOIN modules m ON m.id=r.mid
              LEFT JOIN module_trash t ON t.module_id=r.mid
              LEFT JOIN purged_module_names n ON n.module_id=r.mid
-             WHERE NOT EXISTS (SELECT 1 FROM module_index_trash x WHERE x.index_id=i.id)
-               AND (r.kind=0 OR NOT EXISTS (
+             WHERE (r.kind=3 OR NOT EXISTS (SELECT 1 FROM module_index_trash x WHERE x.index_id=i.id))
+               AND (r.kind IN (0,3) OR NOT EXISTS (
                     SELECT 1 FROM module_index_publish_policy p
                     JOIN module_index_frozen_manifests f ON f.index_id=p.index_id
                     WHERE p.index_id=i.id AND p.strategy='frozen'))
-               AND (r.kind<>2 OR NOT EXISTS (
+               AND (r.kind NOT IN (2,3) OR NOT EXISTS (
                     SELECT 1 FROM trash_items x WHERE x.kind='showroom' AND x.object_id=r.sid))"
         )?;
         let mut rows = stmt.query([])?;
@@ -60,10 +81,15 @@ impl crate::store::Store {
             if kind == 0 {
                 out.editable.insert(mid.clone());
             }
-            if kind == 2 {
+            if kind == 2 || kind == 3 {
                 out.shows.entry(row.get(4)?).or_insert((row.get(5)?, BTreeSet::new())).1.insert(mid.clone());
             }
-            out.indexes.entry(row.get(0)?).or_insert((row.get(1)?, BTreeSet::new())).1.insert(mid);
+            // A local show's release entries are the show's
+            // reference, not the index head's; the index side
+            // is already counted through its own heads/pins.
+            if kind != 3 {
+                out.indexes.entry(row.get(0)?).or_insert((row.get(1)?, BTreeSet::new())).1.insert(mid);
+            }
         }
         Ok(out)
     }

@@ -359,3 +359,42 @@ fn local_publish_heals_dangling_show_and_respects_owner_state() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn local_show_counts_as_module_reference() {
+    let (root, mut s, index, first) = seed("release-refs");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let entries = s.read_module_index_entries(&first).unwrap();
+    let module_id = s
+        .get_module_version(&entries[0].version_id)
+        .unwrap()
+        .unwrap()
+        .module_id;
+    let refs = s.module_references().unwrap();
+    assert!(
+        refs.shows.get(&show).is_some_and(|(_, ids)| ids.contains(&module_id)),
+        "local show missing from module references: {:?}",
+        refs.shows.keys().collect::<Vec<_>>()
+    );
+    let counts = s.module_latest_reference_counts(&module_id).unwrap();
+    assert_eq!(counts.2 + counts.3, 1, "republish impact showrooms: {counts:?}");
+    let outcomes = s
+        .org_follow_apply(&module_id, &entries[0].version_id, "rev", true)
+        .unwrap();
+    assert!(
+        outcomes.iter().any(|o| o.subscriber_kind == "showroom" && o.subscriber_id == show),
+        "local show missing from follow subscribers"
+    );
+    // Dual-holder: the index goes to the recycle bin, the
+    // show still presents the module and still counts.
+    s.delete_module_index(&index).unwrap();
+    let refs = s.module_references().unwrap();
+    assert!(
+        refs.shows.get(&show).is_some_and(|(_, ids)| ids.contains(&module_id)),
+        "local show lost after index trash"
+    );
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}

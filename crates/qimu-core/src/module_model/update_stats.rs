@@ -189,9 +189,16 @@ pub fn module_reference_counts(
         if index_ids.is_empty() || !table_exists(conn, "showroom")? {
             return Ok(0);
         }
-        let mut stmt = conn.prepare(
-            "SELECT id FROM showroom WHERE canon_index_id=?1",
-        )?;
+        // A local showroom anchors a release id, not the
+        // index: reach it through showroom_releases -> tag.
+        let mut stmt = conn.prepare(if table_exists(conn, "showroom_releases")? {
+            "SELECT id FROM showroom WHERE canon_index_id=?1
+             UNION SELECT sr.showroom_id FROM showroom_releases sr
+             JOIN module_index_release_tags t ON t.id=sr.release_id
+             JOIN showroom s ON s.id=sr.showroom_id WHERE t.index_id=?1"
+        } else {
+            "SELECT id FROM showroom WHERE canon_index_id=?1"
+        })?;
         let mut seen: HashSet<String> = HashSet::new();
         for index_id in index_ids {
             let rows = stmt.query_map(params![index_id], |r| {
@@ -236,9 +243,14 @@ pub(crate) fn record_auto_update_events(
     let now = crate::auth::now_ms();
     let mut objects: Vec<(&str, String)> = Vec::new();
     if table_exists(conn, "showroom")? {
-        let mut stmt = conn.prepare(
-            "SELECT id FROM showroom WHERE canon_index_id=?1",
-        )?;
+        let mut stmt = conn.prepare(if table_exists(conn, "showroom_releases")? {
+            "SELECT id FROM showroom WHERE canon_index_id=?1
+             UNION SELECT sr.showroom_id FROM showroom_releases sr
+             JOIN module_index_release_tags t ON t.id=sr.release_id
+             JOIN showroom s ON s.id=sr.showroom_id WHERE t.index_id=?1"
+        } else {
+            "SELECT id FROM showroom WHERE canon_index_id=?1"
+        })?;
         for index_id in &index_ids {
             let rows = stmt.query_map(params![index_id], |r| {
                 r.get::<_, String>(0)

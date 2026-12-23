@@ -299,7 +299,14 @@ impl Store {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id FROM showroom WHERE canon_index_id=?1 ORDER BY created_ms, id",
+                    // Local showrooms anchor a release id;
+                    // reach them through the release link.
+                    "SELECT id,created_ms FROM showroom WHERE canon_index_id=?1
+                     UNION SELECT s.id,s.created_ms FROM showroom s
+                     JOIN showroom_releases sr ON sr.showroom_id=s.id
+                     JOIN module_index_release_tags t ON t.id=sr.release_id
+                     WHERE t.index_id=?1
+                     ORDER BY created_ms, id",
                 )
                 .map_err(db_err)?;
             let showrooms = stmt
