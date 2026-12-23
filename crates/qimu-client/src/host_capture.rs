@@ -714,10 +714,6 @@ impl App {
     ) {
         match landing {
             PasteLanding::Wall => {
-                // The page wall's file paste runs the
-                // per-page plan (user ruling 2026-12-02):
-                // pasted decks land page by page, never
-                // folded or adopted into earlier blocks.
                 // A located insertion seam on the #30
                 // wall names the landing folder (user
                 // rulings 2026-12-11 / 2026-12-12: click
@@ -737,7 +733,7 @@ impl App {
                     }
                     _ => self.content.folder_filter.clone(),
                 };
-                self.paste_import_files(files, folder, true);
+                self.paste_import_files(files, folder);
             }
             PasteLanding::Unit | PasteLanding::DeckWall | PasteLanding::LocalWall { .. } => {
                 self.say("整份 PPT 请到页面或索引页粘贴");

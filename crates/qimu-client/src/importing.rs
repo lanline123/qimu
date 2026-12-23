@@ -869,9 +869,7 @@ fn module_import_lazy_call(
 /// runs exactly like every other entry's; the whole-deck
 /// duplicate verdict is advisory on this road (the one-shot
 /// commit never re-checks it, and the lazy open acknowledges
-/// it), and the deck commits on its opened default plan —
-/// the canonical form of the automatic section grouping the
-/// staged LAN save used to run. Large decks take the same
+/// it), and new-module saves use the same per-page plan as file imports. Large decks take the same
 /// lazy road as any other entry. Returns the commit's
 /// completion message and landed module set.
 pub(super) fn module_import_bytes_thread(
@@ -891,6 +889,10 @@ pub(super) fn module_import_bytes_thread(
         "/v1/module-imports/open",
         Some(body),
     )?;
+    let plan = match target {
+        ModulePlanTarget::NewModules { .. } => module_import_per_page_plan(&value),
+        ModulePlanTarget::ExistingModule(_) => None,
+    };
     let page_count = value
         .get("opened")
         .and_then(|o| o.get("pages"))
@@ -898,9 +900,9 @@ pub(super) fn module_import_bytes_thread(
         .map(|a| a.len())
         .unwrap_or(0);
     if module_import_uses_lazy(page_count) {
-        module_import_lazy_call(local, server, token, target, name, bytes, &value, None, None, None)
+        module_import_lazy_call(local, server, token, target, name, bytes, &value, plan, None, None)
     } else {
-        module_import_commit_call(local, server, token, target, name, bytes, &value, None, None)
+        module_import_commit_call(local, server, token, target, name, bytes, &value, plan, None)
     }
 }
 
@@ -1033,20 +1035,15 @@ impl App {
             "正在为模块创建正式版并导入",
             None,
             false,
-            false,
         );
     }
 
-    /// Import a dropped PPTX as new canonical modules -- when
-    /// `per_page` is true every slide lands as its own
-    /// one-page module; otherwise the opened plan decides the
-    /// modules (one block per section, or the single deck).
+    /// Import a dropped PPTX as new canonical modules.
     pub(super) fn import_module_ppt_new_path(
         &mut self,
         path: std::path::PathBuf,
         group_id: String,
         folder_id: String,
-        per_page: bool,
     ) {
         self.start_module_import(
             path,
@@ -1057,7 +1054,6 @@ impl App {
             },
             "正在新建模块并导入",
             None,
-            per_page,
             false,
         );
     }
@@ -1070,10 +1066,7 @@ impl App {
     /// behaviour it had before plans existed.
     ///
     /// `lang` is the caller's explicit language （导入为
-    /// {语言}), riding the open; `per_page` is the scoped
-    /// pipeline's plan flag — the import commits a per-page
-    /// plan built from the open and never pauses on the
-    /// plan prompt. `server_ok` lifts the local-library
+    /// {语言}), riding the open. `server_ok` lifts the local-library
     /// requirement: the module faces' own entries keep it
     /// (their gestures exist only over a local library),
     /// while the scoped pipeline's entries run in a server
@@ -1086,9 +1079,11 @@ impl App {
         target: ModulePlanTarget,
         busy_label: &str,
         lang: Option<String>,
-        per_page: bool,
         server_ok: bool,
     ) {
+        // Every file entry uses the same policy. An explicitly targeted
+        // module remains a version import, never a new-module import.
+        let per_page = matches!(target, ModulePlanTarget::NewModules { .. });
         if self.importing.is_some() {
             self.msg = "正在导入，请稍候".to_string();
             return;
@@ -1410,7 +1405,7 @@ impl App {
             .add_filter("PowerPoint", &["pptx"])
             .pick_file()
         {
-            self.import_ppt_path_scoped(path, None, Some(index_folder_id), None, false);
+            self.import_ppt_path_scoped(path, None, Some(index_folder_id), None);
         }
     }
 
@@ -1471,21 +1466,10 @@ impl App {
     /// running, the rest queue on `paste_import_queue` and
     /// drain one at a time (the pipeline's one-at-a-time
     /// latch is `importing` itself).
-    ///
-    /// `per_page` is the caller's plan, decided by ENTRY
-    /// POINT alone (paste plan, user ruling 2026-12-02): the
-    /// page wall's file paste passes true — every page lands
-    /// as its own one-page block, no section folding, no
-    /// same-folder wrapper adoption, matching the byte
-    /// channel's per-page form — while the index overview's
-    /// file fall-through passes false and keeps the standing
-    /// import behavior. The queue carries the flag per file
-    /// so a drained deck runs the plan its own gesture chose.
     pub(super) fn paste_import_files(
         &mut self,
         files: Vec<std::path::PathBuf>,
         folder_id: Option<String>,
-        per_page: bool,
     ) {
         if !self.need_identity_local("粘贴导入") {
             return;
@@ -1517,11 +1501,11 @@ impl App {
         let mut it = good.into_iter();
         if self.importing.is_none() {
             if let Some(first) = it.next() {
-                self.import_ppt_path_scoped(first, folder_id.clone(), None, None, per_page);
+                self.import_ppt_path_scoped(first, folder_id.clone(), None, None);
             }
         }
         for rest in it {
-            self.paste_import_queue.push((rest, folder_id.clone(), per_page));
+            self.paste_import_queue.push((rest, folder_id.clone()));
         }
         if !bad.is_empty() {
             self.say(format!(
@@ -1538,8 +1522,8 @@ impl App {
         if self.importing.is_some() || self.paste_import_queue.is_empty() {
             return;
         }
-        let (path, folder_id, per_page) = self.paste_import_queue.remove(0);
-        self.import_ppt_path_scoped(path, folder_id, None, None, per_page);
+        let (path, folder_id) = self.paste_import_queue.remove(0);
+        self.import_ppt_path_scoped(path, folder_id, None, None);
     }
 
 
@@ -1552,27 +1536,13 @@ impl App {
     /// points at. The identity / already-importing gates
     /// stay with the callers; this body is the pipeline
     /// itself, unchanged.
-    ///
-    /// The plan this funnel runs is per-page (user ruling
-    /// 2026-12-03, reversing batch41's import-button
-    /// exception): every page lands as its own one-page
-    /// block, no section folding — the same caliber the
-    /// page wall's file paste and the page-side drop run.
-    /// Since line P5-8 the landing is canonical: one new
-    /// module per page, and the auto-built index covers
-    /// the deck with one follow-latest entry per module
-    /// (design §5.2's shape, replacing the legacy
-    /// locked-entry-per-page index this funnel used to
-    /// build). An explicit `lang` （导入为{语言}) rides as
-    /// before, as every page's import language, ahead of
-    /// auto-detection.
     pub(super) fn import_ppt_path(
         &mut self,
         path: std::path::PathBuf,
         folder_id: Option<String>,
         lang: Option<String>,
     ) {
-        self.import_ppt_path_scoped(path, folder_id, None, lang, true);
+        self.import_ppt_path_scoped(path, folder_id, None, lang);
     }
 
     /// import_ppt_path with an index-side landing (drag-and-
@@ -1582,13 +1552,6 @@ impl App {
     /// blocks land folder-less （未分类） and the index follows
     /// the dropped folder structure. None keeps the standing
     /// landing （未分类） every existing caller runs on.
-    ///
-    /// `per_page` is the same drop line's plan flag, decided
-    /// by the drop's ENTRY surface: a drop on the page wall
-    /// (#30) passes true (every page its own block, no
-    /// section folding — the paste plan, user ruling
-    /// 2026-12-02), a drop on the index wall (#20) passes
-    /// false.
     ///
     /// Since line P5-8 this funnel runs the canonical import
     /// flow (design §8.2, batches two and three): the deck is
@@ -1609,7 +1572,6 @@ impl App {
         folder_id: Option<String>,
         index_folder_id: Option<String>,
         lang: Option<String>,
-        per_page: bool,
     ) {
         self.default_import_group();
         let target = ModulePlanTarget::NewModules {
@@ -1617,7 +1579,7 @@ impl App {
             folder_id: folder_id.unwrap_or_default(),
             index_folder_id: index_folder_id.unwrap_or_default(),
         };
-        self.start_module_import(path, target, "正在导入", lang, per_page, true);
+        self.start_module_import(path, target, "正在导入", lang, true);
     }
 
     /// Import-plan confirmation (line P5-3, design §3.3):
@@ -2795,6 +2757,31 @@ mod lan_save_import_tests {
     }
 
     #[test]
+    fn large_file_import_creates_one_module_per_new_page_and_reuses_on_repeat() {
+        let root = root();
+        let local = std::sync::Arc::new(crate::local_store::LocalStore::open(&root).unwrap());
+        let target = ModulePlanTarget::NewModules {
+            group_id: local.default_group_id.clone(),
+            folder_id: String::new(),
+            index_folder_id: String::new(),
+        };
+        let titles: Vec<_> = (1..=121).map(|i| format!("测试内容第{i}页")).collect();
+        let slides: Vec<_> = titles.iter().map(String::as_str).collect();
+        let bytes = deck_bytes(&slides, &[("整稿", (0..121).collect())]);
+        let local = Some(local);
+        for round in 1..=2 {
+            module_import_bytes_thread(&local, "", None, &target, "大稿.pptx", &bytes).unwrap();
+            assert_eq!(db_count(&root, "SELECT COUNT(*) FROM modules"), 121);
+            assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_versions"), 121);
+            assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_pages"), 121);
+            assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_indexes"), round);
+            assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_index_entries"), 121 * round);
+        }
+        drop(local);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn lan_save_lands_canonically_and_reuses_pages_by_fingerprint() {
         let root = root();
         let local = std::sync::Arc::new(
@@ -2826,16 +2813,16 @@ mod lan_save_import_tests {
             "the save reports its auto-index: {message}"
         );
 
-        // Canonical final state: one module per section,
+        // Canonical final state: one module per new page,
         // one formal apiece, three shared page entities
         // under three references, one auto-index.
-        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM modules"), 2);
+        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM modules"), 3);
         assert_eq!(
             db_count(
                 &root,
                 "SELECT COUNT(*) FROM module_versions WHERE kind='formal'"
             ),
-            2
+            3
         );
         assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_pages"), 3);
         assert_eq!(
@@ -2843,7 +2830,7 @@ mod lan_save_import_tests {
             3
         );
         assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_indexes"), 1);
-        // The auto-index's head carries both modules.
+        // The auto-index's head carries all three modules.
         let index_id: String = {
             let conn = rusqlite::Connection::open(root.join("qimu.db")).unwrap();
             conn.query_row("SELECT id FROM module_indexes LIMIT 1", [], |r| {
@@ -2859,7 +2846,7 @@ mod lan_save_import_tests {
             )
             .expect("the branch read is claimed locally")
             .expect("the branch read succeeds");
-        assert_eq!(head["stored_entries"].as_array().unwrap().len(), 2);
+        assert_eq!(head["stored_entries"].as_array().unwrap().len(), 3);
 
         // Saving the same deck again (a second share of it,
         // or a retry after a lost first save): whole-group
@@ -2878,7 +2865,7 @@ mod lan_save_import_tests {
         )
         .expect("a repeat LAN save still lands");
         assert!(message2.contains("已自动创建索引"));
-        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM modules"), 2);
+        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM modules"), 3);
         assert_eq!(
             db_count(&root, "SELECT COUNT(*) FROM module_pages"),
             3,
