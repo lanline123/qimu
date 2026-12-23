@@ -845,6 +845,9 @@ impl App {
     }
 
     pub(super) fn find_showroom_item(&self, id: &str) -> Option<Value> {
+        if id.contains('@') {
+            return self.showroom.releases.as_ref()?.rows.iter().find(|r| s(r,"id")==id).cloned();
+        }
         self.showroom_pending
             .iter()
             .chain(self.review.records.iter())

@@ -356,6 +356,7 @@ impl App {
             self.card_mine(&s(item, "submitted_by")),
             self.showroom_cut(&id),
             |app, ui| {
+                app.release_button(ui,item);
                 app.missing_chip(ui, &id, true);
                 let intro = s(item, "intro");
                 if !intro.is_empty() {

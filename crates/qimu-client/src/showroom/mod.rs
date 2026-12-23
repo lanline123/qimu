@@ -17,6 +17,8 @@ mod detail;
 mod normal_ui;
 mod tiles;
 mod body;
+mod history;
+pub(crate) use history::ReleaseBrowser;
 
 pub(super) use state::*;
 pub(super) use helpers::*;

@@ -77,7 +77,7 @@ impl App {
 
     // --- Face navigation and the branch-merge face ---
 
-    fn canonical_action_select_index(&mut self, id: String) {
+    pub(crate) fn canonical_action_select_index(&mut self, id: String) {
         if let Some(name) = self.index.canonical_index_names.get(&id).cloned() {
             self.note_recent("index", &id, &name, "");
         }

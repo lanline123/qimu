@@ -213,6 +213,7 @@ impl App {
                             CardVariant::Normal,
                             app.showroom_cut(&item_id),
                             |app, ui| {
+                                app.release_button(ui,e);
                                 let pages = app
                                     .showroom_live
                                     .iter()
@@ -654,6 +655,7 @@ impl App {
             self.card_mine(&s(e, "submitted_by")),
             self.showroom_cut(&lid),
             |app, ui| {
+                app.release_button(ui,e);
                 let pages = showroom_card_pages(e);
                 // The merged tags (user ruling 2026-12-06
                 // 23:08): 页数 and 缺译 ride the tag set;

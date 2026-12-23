@@ -516,6 +516,21 @@ fn install_transaction(conn: &Connection, migrate: bool) -> rusqlite::Result<()>
             UNIQUE(index_id,branch,tag),
             UNIQUE(index_id,branch,major,minor,patch)
          );
+         CREATE TABLE IF NOT EXISTS release_preferences (
+            showroom_id TEXT PRIMARY KEY,default_release TEXT,custom_title INTEGER NOT NULL DEFAULT 0,
+            cover_page_id TEXT,cover_image BLOB
+         );
+         CREATE TABLE IF NOT EXISTS release_repair_log (
+            release_id TEXT NOT NULL REFERENCES module_index_release_tags(id) ON DELETE CASCADE,
+            previous_commit TEXT NOT NULL, created_ms INTEGER NOT NULL, PRIMARY KEY(release_id,previous_commit)
+         );
+         CREATE TABLE IF NOT EXISTS release_numbers (
+            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+            branch TEXT NOT NULL,major INTEGER NOT NULL,minor INTEGER NOT NULL,patch INTEGER NOT NULL,
+            PRIMARY KEY(index_id,branch,major,minor,patch)
+         );
+         INSERT OR IGNORE INTO release_numbers SELECT index_id,branch,major,minor,patch
+            FROM module_index_release_tags WHERE index_id IS NOT NULL;
          CREATE TABLE IF NOT EXISTS showroom_releases (
             showroom_id TEXT NOT NULL,
             release_id TEXT NOT NULL REFERENCES module_index_release_tags(id) ON DELETE RESTRICT,

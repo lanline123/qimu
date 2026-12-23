@@ -394,6 +394,7 @@ impl LocalStore {
             .unwrap_or_default();
         // Perf line P7: per-language names for the whole list
         // in one batched query, not one per item.
+        let releases = store.local_release_labels().unwrap_or_default();
         let item_ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
         let name_maps = store
             .object_names_maps("showroom", &item_ids)
@@ -415,6 +416,10 @@ impl LocalStore {
                 // in the caller's presented language when one
                 // was named. Legacy rows carry no such key.
                 if let Some(canon_index_id) = &item.canon_index_id {
+                    if let Some((number, label)) = releases.get(canon_index_id) {
+                        value["release_number"] = json!(number);
+                        value["release_tag"] = json!(label);
+                    }
                     if let Ok(canon_entries) = store.read_showroom_canon_entries(
                         canon_index_id,
                         item.canon_commit_id.as_deref(),

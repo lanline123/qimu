@@ -1,0 +1,303 @@
+use super::*;
+
+pub(crate) struct ReleaseBrowser {
+    show: String,
+    title: String,
+    pub(crate) rows: Vec<Value>,
+    search: String,
+    rename: Option<(String, String)>,
+    remove: Option<String>,
+}
+
+impl App {
+    pub(crate) fn release_button(&mut self, ui: &mut egui::Ui, item: &Value) {
+        let number = s(item, "release_number");
+        if number.is_empty() {
+            return;
+        }
+        if ui.link(&number).on_hover_text("历史版本").clicked() {
+            let id = s(item, "id");
+            let show = id.split('@').next().unwrap_or("").to_owned();
+            match self.load_releases(&show) {
+                Ok(browser) => {
+                    self.showroom.releases = Some(browser);
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                    self.showroom.stack.pop_to(0);
+                }
+                Err(e) => self.msg = e,
+            }
+        }
+    }
+
+    fn load_releases(&self, show: &str) -> Result<ReleaseBrowser, String> {
+        let local = self.local.as_ref().ok_or("本地库未打开")?;
+        let lang = self.pref_lang();
+        let store = local.store.lock().unwrap();
+        let item = store.get_showroom(show)?.ok_or("演示已移入回收站")?;
+        let history = store.showroom_release_history(show)?;
+        let mut rows = Vec::new();
+        for (pos, t) in history.iter().enumerate() {
+            let mut row = serde_json::to_value(&item).map_err(|e| e.to_string())?;
+            let entries =
+                store.read_showroom_canon_entries(&t.id, Some(&t.commit_id), Some(&lang))?;
+            row["id"] = json!(format!("{}@{}", show, t.id));
+            row["showroom_id"] = json!(show);
+            row["release_id"] = json!(t.id);
+            row["release_tag"] = json!(t.tag);
+            row["release_number"] = json!(format!(
+                "v{}.{}.{}",
+                t.number.major, t.number.minor, t.number.patch
+            ));
+            row["canon_index_id"] = json!(t.id);
+            row["canon_commit_id"] = json!(t.commit_id);
+            row["canon_entries"] = json!(entries);
+            row["latest"] = json!(pos == 0);
+            row["default"] = json!(item.canon_index_id.as_deref() == Some(t.id.as_str()));
+            rows.push(row);
+        }
+        Ok(ReleaseBrowser {
+            show: show.into(),
+            title: item.title,
+            rows,
+            search: String::new(),
+            rename: None,
+            remove: None,
+        })
+    }
+
+    pub(crate) fn release_browser(&mut self, ui: &mut egui::Ui) {
+        let Some(mut page) = self.showroom.releases.take() else {
+            return;
+        };
+        let mut back = ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && page.rename.is_none()
+            && page.remove.is_none();
+        ui.horizontal(|ui| {
+            back |= ui.button("← 返回").clicked();
+            ui.heading(format!("{} / 历史版本", page.title));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut page.search)
+                        .hint_text("搜索版本")
+                        .desired_width(180.0),
+                );
+            });
+        });
+        if back {
+            self.showroom.selected_card = Some(page.show);
+            self.showroom.multi.clear();
+            return;
+        }
+        ui.separator();
+        let mut action = None;
+        let mut open = None;
+        let query = page.search.trim().to_lowercase();
+        let selected = self.showroom.selected_card.clone();
+        let mut pick = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("release-grid", &page.show))
+            .show(ui, |ui| {
+                let (columns, width) = showroom_columns_for_width(ui.available_width(), 280.0);
+                let rows: Vec<_> = page
+                    .rows
+                    .iter()
+                    .filter(|row| {
+                        format!("{} {}", s(row, "release_number"), s(row, "release_tag"))
+                            .to_lowercase()
+                            .contains(&query)
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    ui.weak("没有匹配的版本");
+                }
+                for group in rows.chunks(columns) {
+                    ui.horizontal_top(|ui| {
+                        for row in group {
+                            let id = s(row, "id");
+                            let release = s(row, "release_id");
+                            let number = s(row, "release_number");
+                            let title = s(row, "release_tag");
+                            let cover = s(&row["canon_entries"][0], "version_id");
+                            let marked = selected.as_ref() == Some(&id);
+                            let card = self.std_card(
+                                ui,
+                                StdCard {
+                                    width,
+                                    min_height: width * 9.0 / 16.0 + CARD_BODY_H,
+                                    title: &title,
+                                    cover: &cover,
+                                    cover_page: 0,
+                                    cover_lang: None,
+                                    cover_presentation: None,
+                                    selected: marked,
+                                    scope: None,
+                                    variant: CardVariant::Normal,
+                                    cut: false,
+                                },
+                                |_, ui| {
+                                    ui.horizontal(|ui| {
+                                        if number.to_lowercase() != title.to_lowercase() {
+                                            ui.weak(&number);
+                                        }
+                                        if row["latest"] == true {
+                                            ui.strong("最新");
+                                        }
+                                        if row["default"] == true {
+                                            ui.strong("默认");
+                                        }
+                                    });
+                                },
+                            );
+                            let resp = ui.interact(
+                                card.response.rect,
+                                ui.id().with(&id),
+                                egui::Sense::click(),
+                            );
+                            if resp.clicked() || resp.secondary_clicked() {
+                                pick = Some(id.clone())
+                            }
+                            if resp.double_clicked() {
+                                open = Some((*row).clone());
+                            }
+                            if marked && ui.input(|i| i.key_pressed(egui::Key::F2)) {
+                                page.rename = Some((release.clone(), title.clone()));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("打开").clicked() {
+                                    open = Some((*row).clone());
+                                    ui.close()
+                                }
+                                if ui.button("重命名").clicked() {
+                                    page.rename = Some((release.clone(), title.clone()));
+                                    ui.close()
+                                }
+                                for label in [
+                                    "设为默认版本",
+                                    "恢复自动跟随最新版本",
+                                    "恢复默认名称",
+                                    "前往或恢复关联索引",
+                                    "另存为新索引",
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        action = Some((label, release.clone(), String::new()));
+                                        ui.close()
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("删除版本").clicked() {
+                                    page.remove = Some(release.clone());
+                                    ui.close()
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+            });
+        if let Some(id) = pick {
+            self.showroom.selected_card = Some(id);
+            self.showroom.multi.clear();
+        }
+        if let Some((id, mut name)) = page.rename.take() {
+            let mut close = false;
+            egui::Window::new("重命名 Tag")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut name).char_limit(32));
+                    ui.label("索引和演示中的名称将同步更新");
+                    ui.horizontal(|ui| {
+                        close = ui.button("取消").clicked();
+                        if ui.button("保存").clicked() {
+                            action = Some(("重命名", id.clone(), name.clone()));
+                            close = true;
+                        }
+                    });
+                });
+            if !close {
+                page.rename = Some((id, name))
+            }
+        }
+        if let Some(id) = page.remove.take() {
+            let mut close = false;
+            egui::Window::new("删除演示版本")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(if page.rows.len() == 1 {
+                        "最后一个版本将随演示移入回收站。"
+                    } else {
+                        "从演示中移除此版本，索引中的 Tag 不受影响。"
+                    });
+                    ui.horizontal(|ui| {
+                        close = ui.button("取消").clicked();
+                        if ui.button("删除").clicked() {
+                            action = Some(("删除", id.clone(), String::new()));
+                            close = true;
+                        }
+                    });
+                });
+            if !close {
+                page.remove = Some(id)
+            }
+        }
+        if let Some((op, id, name)) = action {
+            let result = (|| -> Result<Option<String>, String> {
+                let local = self.local.as_ref().ok_or("本地库未打开")?;
+                let store = local.store.lock().unwrap();
+                match op {
+                    "重命名" => store.rename_release_tag(&id, &name)?,
+                    "删除" => store.remove_showroom_release(&page.show, &id)?,
+                    "设为默认版本" => {
+                        store.set_showroom_default_release(&page.show, Some(&id))?
+                    }
+                    "恢复自动跟随最新版本" => {
+                        store.set_showroom_default_release(&page.show, None)?
+                    }
+                    "恢复默认名称" => store.reset_showroom_title(&page.show)?,
+                    _ => {
+                        return store
+                            .index_from_release(
+                                &page.show,
+                                &id,
+                                op == "另存为新索引",
+                                &local.default_group_id,
+                                &local.owner.display_name,
+                            )
+                            .map(Some)
+                    }
+                }
+                Ok(None)
+            })();
+            match result {
+                Ok(index) => {
+                    self.refresh_local();
+                    if let Some(index) = index {
+                        self.navigate_to(Page::Index);
+                        self.canonical_action_select_index(index);
+                        return;
+                    }
+                    if op == "删除" {
+                        self.showroom.selected_card = None;
+                    }
+                    match self.load_releases(&page.show) {
+                        Ok(mut fresh) => {
+                            fresh.search = page.search;
+                            page = fresh;
+                        }
+                        Err(e) => {
+                            self.msg = e;
+                            return;
+                        }
+                    }
+                }
+                Err(e) => self.msg = e,
+            }
+        }
+        self.showroom.releases = Some(page);
+        if let Some(row) = open {
+            self.open_showroom_deck(&row)
+        }
+    }
+}

@@ -229,7 +229,7 @@ pub fn delete_index(conn: &mut Connection, index_id: &str) -> rusqlite::Result<(
 /// left. Restoring an index that is not in the bin
 /// (never deleted, already restored, or already purged)
 /// is an error naming the bin, never a silent no-op.
-pub fn restore_index(conn: &mut Connection, index_id: &str) -> rusqlite::Result<()> {
+pub fn restore_index(conn: &Connection, index_id: &str) -> rusqlite::Result<()> {
     let changed = conn.execute(
         "DELETE FROM module_index_trash WHERE index_id=?1",
         params![index_id],

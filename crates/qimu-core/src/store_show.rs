@@ -347,7 +347,10 @@ impl Store {
         if self.object_base_name("showroom", id)?.is_none() {
             return Err("演示条目不存在".into());
         }
-        self.set_object_name("showroom", id, title, lang)
+        self.set_object_name("showroom", id, title, lang)?;
+        self.conn.execute("INSERT INTO release_preferences(showroom_id,custom_title) VALUES(?1,1)
+            ON CONFLICT(showroom_id) DO UPDATE SET custom_title=1",[id]).map_err(db_err)?;
+        Ok(())
     }
 
     fn showroom_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ShowroomRec> {

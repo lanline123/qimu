@@ -52,6 +52,7 @@ pub(crate) enum OrgTreeSel {
 }
 
 pub(crate) struct ShowroomState {
+    pub(crate) releases: Option<ReleaseBrowser>,
     pub(crate) zone: String, // all | org | library | inbox | groups
     /// One-shot landing correction for the org zone (org
     /// slice convergence, 2026-12-04): the state is born on
@@ -239,6 +240,7 @@ impl Default for ShowroomState {
             group_id: None,
             org_tree_sel: None,
             org_tree_closed: std::collections::HashSet::new(),
+            releases: None,
             selected_card: None,
             multi: Vec::new(),
             frame_rects: Vec::new(),

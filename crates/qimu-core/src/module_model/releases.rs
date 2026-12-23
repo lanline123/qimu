@@ -27,7 +27,7 @@ fn db(e: rusqlite::Error) -> String {
 fn next_number(conn: &Connection, index: &str, branch: &str) -> rusqlite::Result<SemVer> {
     let latest = conn
         .query_row(
-            "SELECT major,minor,patch FROM module_index_release_tags
+            "SELECT major,minor,patch FROM release_numbers
          WHERE index_id=?1 AND branch=?2 ORDER BY major DESC,minor DESC,patch DESC LIMIT 1",
             params![index, branch],
             |r| Ok(SemVer::new(r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -86,6 +86,10 @@ pub(super) fn add_tag(
             number = number.bumped(Increment::Patch);
         },
     };
+    conn.execute(
+        "INSERT INTO release_numbers VALUES(?1,?2,?3,?4,?5)",
+        params![index, branch, number.major, number.minor, number.patch],
+    )?;
     let id = crate::auth::new_id("release");
     conn.execute(
         "INSERT INTO module_index_release_tags(id,index_id,branch,commit_id,tag,major,minor,patch)
@@ -372,7 +376,7 @@ impl Store {
                 commit_id,
                 owner,
                 "live",
-                None,
+                self.inherited_showroom_folder(&index.folder_id)?.as_deref(),
                 crate::store::SCOPE_ORG_PUBLIC,
             )?
             .id
@@ -383,20 +387,7 @@ impl Store {
             params![show, release.id],
         )
         .map_err(db)?;
-        let latest = tx
-            .query_row(
-                "SELECT t.id,t.commit_id,t.tag,t.major,t.minor,t.patch FROM showroom_releases r
-            JOIN module_index_release_tags t ON t.id=r.release_id WHERE r.showroom_id=?1
-            ORDER BY t.major DESC,t.minor DESC,t.patch DESC LIMIT 1",
-                [&show],
-                read_tag,
-            )
-            .map_err(db)?;
-        tx.execute(
-            "UPDATE showroom SET canon_index_id=?2,canon_commit_id=?3 WHERE id=?1",
-            params![show, latest.id, latest.commit_id],
-        )
-        .map_err(db)?;
+        self.sync_release_anchor(&show)?;
         tx.commit().map_err(db)?;
         Ok(show)
     }
@@ -448,5 +439,274 @@ impl Store {
             )
             .optional()
             .map_err(db)
+    }
+}
+impl Store {
+    pub fn local_release_labels(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT t.id,printf('v%d.%d.%d',major,minor,patch),tag
+            FROM showroom s JOIN module_index_release_tags t ON s.canon_index_id=t.id",
+            )
+            .map_err(db)?;
+        let map = stmt
+            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
+            .map_err(db)?
+            .collect::<Result<_, _>>()
+            .map_err(db)?;
+        Ok(map)
+    }
+
+    pub fn get_showroom_release(
+        &self,
+        show: &str,
+        release: &str,
+    ) -> Result<Option<crate::store::ShowroomRec>, String> {
+        if show.contains('@') || !release.starts_with("release_") {
+            return Ok(None);
+        }
+        let Some(mut item) = self.get_showroom(show)? else {
+            return Ok(None);
+        };
+        let Some(commit) = self
+            .conn
+            .query_row(
+                "SELECT t.commit_id FROM module_index_release_tags t
+            JOIN showroom_releases r ON r.release_id=t.id WHERE r.showroom_id=?1 AND t.id=?2",
+                params![show, release],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db)?
+        else {
+            return Ok(None);
+        };
+        item.id = format!("{show}@{release}");
+        item.canon_index_id = Some(release.into());
+        item.canon_commit_id = Some(commit);
+        Ok(Some(item))
+    }
+
+    pub fn showroom_default_release(&self, show: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT default_release FROM release_preferences WHERE showroom_id=?1",
+                [show],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(db)
+    }
+
+    fn sync_release_anchor(&self, show: &str) -> Result<(), String> {
+        let preferred = self.showroom_default_release(show)?;
+        let (id, commit): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT t.id,t.commit_id FROM showroom_releases r
+            JOIN module_index_release_tags t ON r.release_id=t.id WHERE r.showroom_id=?1
+            ORDER BY (t.id=?2) DESC,t.major DESC,t.minor DESC,t.patch DESC LIMIT 1",
+                params![show, preferred],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db)?;
+        self.conn
+            .execute(
+                "UPDATE showroom SET canon_index_id=?2,canon_commit_id=?3 WHERE id=?1",
+                params![show, id, commit],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    pub fn set_showroom_default_release(&self, show: &str, id: Option<&str>) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        if let Some(id) = id {
+            self.get_showroom_release(show, id)?
+                .ok_or("演示版本不存在")?;
+        }
+        tx.execute(
+            "INSERT INTO release_preferences(showroom_id,default_release) VALUES(?1,?2)
+            ON CONFLICT(showroom_id) DO UPDATE SET default_release=excluded.default_release",
+            params![show, id],
+        )
+        .map_err(db)?;
+        self.sync_release_anchor(show)?;
+        tx.commit().map_err(db)
+    }
+
+    pub fn remove_showroom_release(&self, show: &str, id: &str) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        let item = self
+            .get_showroom_release(show, id)?
+            .ok_or("演示版本不存在")?;
+        if self.showroom_release_history(show)?.len() == 1 {
+            self.trash_add("showroom", show, &item.title, "演示厅", &item.submitted_by)?;
+        } else {
+            tx.execute(
+                "DELETE FROM showroom_releases WHERE showroom_id=?1 AND release_id=?2",
+                params![show, id],
+            )
+            .map_err(db)?;
+            tx.execute("UPDATE release_preferences SET default_release=NULL WHERE showroom_id=?1 AND default_release=?2",
+                params![show,id]).map_err(db)?;
+            self.sync_release_anchor(show)?;
+            self.collect_detached_release(id)?;
+        }
+        tx.commit().map_err(db)
+    }
+
+    pub(crate) fn collect_detached_release(&self, id: &str) -> Result<(), String> {
+        let removed:Option<String>=self.conn.query_row("DELETE FROM module_index_release_tags WHERE id=?1
+            AND index_id IS NULL AND NOT EXISTS (SELECT 1 FROM showroom_releases WHERE release_id=?1)
+            RETURNING commit_id",[id],|r|r.get(0)).optional().map_err(db)?;
+        if let Some(commit) = removed {
+            self.conn.execute("DELETE FROM module_index_commits WHERE id=?1
+                AND NOT EXISTS(SELECT 1 FROM module_indexes i WHERE i.id=module_index_commits.index_id)
+                AND NOT EXISTS(SELECT 1 FROM module_index_release_tags WHERE commit_id=?1)",[commit]).map_err(db)?;
+        }
+        Ok(())
+    }
+
+    pub fn release_source_index(&self, id: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT index_id FROM module_index_release_tags WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(db)
+    }
+
+    pub fn detach_index_tag(&self, index: &str, commit: &str) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        ensure_index_active(&tx, index).map_err(db)?;
+        let id:String=tx.query_row("UPDATE module_index_release_tags SET index_id=NULL
+            WHERE index_id=?1 AND commit_id=?2 AND branch=(SELECT branch FROM module_index_commits WHERE id=?2)
+            RETURNING id",params![index,commit],|r|r.get(0)).map_err(db)?;
+        self.collect_detached_release(&id)?;
+        tx.commit().map_err(db)
+    }
+
+    pub fn reset_showroom_title(&self, show: &str) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        let title:String=tx.query_row("SELECT i.name || CASE WHEN t.branch='main' THEN '' ELSE ' · '||t.branch END
+            FROM showroom s JOIN module_index_release_tags t ON s.canon_index_id=t.id JOIN module_indexes i ON i.id=t.index_id
+            WHERE s.id=?1",[show],|r|r.get(0)).optional().map_err(db)?.ok_or("来源索引不存在")?;
+        tx.execute(
+            "UPDATE showroom SET title=?2 WHERE id=?1",
+            params![show, title],
+        )
+        .map_err(db)?;
+        tx.execute(
+            "UPDATE release_preferences SET custom_title=0 WHERE showroom_id=?1",
+            [show],
+        )
+        .map_err(db)?;
+        tx.commit().map_err(db)
+    }
+
+    fn inherited_showroom_folder(&self, folder: &str) -> Result<Option<String>, String> {
+        if folder.is_empty() {
+            return Ok(None);
+        }
+        let all = self.list_folders()?;
+        let mut path = Vec::new();
+        let mut current = folder;
+        while let Some(f) = all.iter().find(|f| f.id == current) {
+            if path.len() >= all.len() {
+                return Err("文件夹层级异常".into());
+            }
+            path.push(f.name.as_str());
+            current = f.parent_id.as_deref().unwrap_or("");
+        }
+        let mut parent = None;
+        for name in path.into_iter().rev() {
+            parent = Some(
+                match all
+                    .iter()
+                    .find(|f| f.scope == "showroom" && f.parent_id == parent && f.name == name)
+                {
+                    Some(f) => f.id.clone(),
+                    None => {
+                        self.create_folder(name, parent.as_deref(), "showroom", None)?
+                            .id
+                    }
+                },
+            );
+        }
+        Ok(parent)
+    }
+
+    pub fn index_from_release(
+        &self,
+        show: &str,
+        release: &str,
+        independent: bool,
+        group: &str,
+        owner: &str,
+    ) -> Result<String, String> {
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        let item = self
+            .get_showroom_release(show, release)?
+            .ok_or("演示版本不存在")?;
+        if !independent {
+            if let Some(id) = self.release_source_index(release)? {
+                if is_index_trashed(&tx, &id).map_err(db)? {
+                    restore_index(&tx, &id).map_err(db)?;
+                }
+                tx.commit().map_err(db)?;
+                return Ok(id);
+            }
+        }
+        let id = crate::auth::new_id("idx");
+        let now = crate::auth::now_ms();
+        let head = crate::auth::new_id("ic");
+        let source = item.canon_commit_id.ok_or("历史版本不存在")?;
+        tx.execute("INSERT INTO module_indexes(id,name,group_id,folder_id,created_ms) VALUES(?1,?2,?3,'',?4)",
+            params![id,item.title,group,now]).map_err(db)?;
+        tx.execute("INSERT INTO module_index_branches(index_id,name,head_commit_id,created_ms) VALUES(?1,'main',?2,?3)",
+            params![id,head,now]).map_err(db)?;
+        tx.execute(
+            "INSERT INTO module_index_commits(id,index_id,branch,author,message,created_ms)
+            VALUES(?1,?2,'main',?3,'从演示创建索引',?4)",
+            params![head, id, owner, now],
+        )
+        .map_err(db)?;
+        tx.execute("INSERT INTO module_index_entries SELECT ?1,position,module_id,version_id,language,policy_json,entry_json
+            FROM module_index_entries WHERE commit_id=?2",params![head,source]).map_err(db)?;
+        if !independent {
+            for t in self.showroom_release_history(show)? {
+                if self.release_source_index(&t.id)?.is_some() {
+                    return Err("此演示仍有关联索引".into());
+                }
+                let mut commit = t.commit_id;
+                let shared:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM module_index_release_tags WHERE commit_id=?1 AND id<>?2)",
+                    params![commit,t.id],|r|r.get(0)).map_err(db)?;
+                if shared {
+                    let copy = crate::auth::new_id("ic");
+                    tx.execute("INSERT INTO module_index_commits SELECT ?1,?2,'main',NULL,author,message,created_ms FROM module_index_commits WHERE id=?3",params![copy,id,commit]).map_err(db)?;
+                    tx.execute("INSERT INTO module_index_entries SELECT ?1,position,module_id,version_id,language,policy_json,entry_json FROM module_index_entries WHERE commit_id=?2",params![copy,commit]).map_err(db)?;
+                    commit = copy;
+                } else {
+                    tx.execute("UPDATE module_index_commits SET index_id=?1,branch='main',parent_commit_id=NULL WHERE id=?2",params![id,commit]).map_err(db)?;
+                }
+                tx.execute("UPDATE module_index_release_tags SET index_id=?1,branch='main',commit_id=?3 WHERE id=?2",params![id,t.id,commit]).map_err(db)?;
+                tx.execute(
+                    "INSERT INTO release_numbers VALUES(?1,'main',?2,?3,?4)",
+                    params![id, t.number.major, t.number.minor, t.number.patch],
+                )
+                .map_err(db)?;
+            }
+            self.sync_release_anchor(show)?;
+        }
+        tx.commit().map_err(db)?;
+        Ok(id)
     }
 }

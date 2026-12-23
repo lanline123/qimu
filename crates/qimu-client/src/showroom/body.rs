@@ -31,7 +31,11 @@ impl App {
             }
         }
         if matches!(self.showroom.stack.top(), SrFrame::Wall) {
-            self.showroom_wall(ui);
+            if self.showroom.releases.is_some() {
+                self.release_browser(ui);
+            } else {
+                self.showroom_wall(ui);
+            }
             return;
         }
         // #406 (user ruling 2026-12-01): the deck's

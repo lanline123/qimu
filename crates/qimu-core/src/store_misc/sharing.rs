@@ -1263,6 +1263,9 @@ impl Store {
     }
 
     pub fn get_showroom(&self, id: &str) -> SResult<Option<ShowroomRec>> {
+        if let Some((show, release)) = id.split_once('@') {
+            return self.get_showroom_release(show, release);
+        }
         // Perf line P7: was list_showroom(None) — the whole
         // table plus the whole trash overlay — filtered in
         // memory for one row, on paths as hot as the client's

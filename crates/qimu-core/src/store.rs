@@ -1394,6 +1394,17 @@ impl Store {
             .map_err(db_err)?;
         crate::module_model::install(&conn).map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS follow_index_title
+            AFTER UPDATE OF name ON module_indexes WHEN NEW.name<>OLD.name BEGIN
+                UPDATE showroom SET title=NEW.name || COALESCE((
+                    SELECT CASE WHEN t.branch='main' THEN '' ELSE ' · '||t.branch END
+                    FROM module_index_release_tags t WHERE t.id=showroom.canon_index_id),'')
+                WHERE canon_index_id IN (SELECT id FROM module_index_release_tags WHERE index_id=NEW.id)
+                  AND NOT EXISTS(SELECT 1 FROM release_preferences p WHERE p.showroom_id=showroom.id AND p.custom_title=1);
+            END;
+            CREATE TRIGGER IF NOT EXISTS remove_release_preferences AFTER DELETE ON showroom BEGIN
+                DELETE FROM release_preferences WHERE showroom_id=OLD.id;
+            END;").map_err(db_err)?;
 
         // Perf line P7 (local-library lock/query): secondary
         // indexes for the local faces' standing lookups, each
