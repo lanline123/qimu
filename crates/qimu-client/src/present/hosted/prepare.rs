@@ -42,7 +42,6 @@ pub(super) struct PreparedShow {
     pub(super) build_damage: BuildDamage,
     pub(super) notice: String,
     pub(super) started: Instant,
-    pub(super) preview: Option<egui::ColorImage>,
     pub(super) timings: ShowTimings,
 }
 
@@ -83,7 +82,6 @@ impl PreparedShow {
             build_damage,
             notice,
             started,
-            preview: None,
             timings: ShowTimings {
                 check_ms,
                 build_ms,
@@ -199,7 +197,7 @@ impl BarShow {
         // lazy page bytes load once, shared through their
         // OnceLock), and its refusal still reports first,
         // exactly as the serial order did.
-        let (prepared, early_preview) = std::thread::scope(|scope| {
+        let prepared = std::thread::scope(|scope| {
             let check = scope.spawn(|| {
                 let t = Instant::now();
                 let notice = crate::release_ui::check_show_spec(
@@ -209,7 +207,6 @@ impl BarShow {
                 );
                 (notice, t.elapsed().as_millis())
             });
-            let mut early_preview: Option<egui::ColorImage> = None;
             let mut preview_ms = 0;
             let mut preview_ready_ms = None;
             // Index playback resolves its starting offset on the UI thread.
@@ -229,8 +226,7 @@ impl BarShow {
                             && (ratio - slide_size.0 / slide_size.1).abs() < 0.005
                         {
                             preview_ready_ms = Some(started.elapsed().as_millis());
-                            on_preview((image.clone(), slide_size));
-                            early_preview = Some(image);
+                            on_preview((image, slide_size));
                         }
                     }
                 }
@@ -258,7 +254,6 @@ impl BarShow {
                     build_damage,
                     notice,
                     started,
-                    preview: None,
                     timings: ShowTimings {
                         read_ms,
                         check_ms,
@@ -268,9 +263,9 @@ impl BarShow {
                     },
                 })
             });
-            (prepared, early_preview)
+            prepared
         });
-        let mut prepared = prepared?;
+        let prepared = prepared?;
         // The speculative budgets bound package bytes, not the
         // decoded media they expand to; drop an oversized
         // prefetch instead of holding it until the click (the
@@ -285,35 +280,6 @@ impl BarShow {
                 > 128 << 20
         {
             return Err("show preload media budget".into());
-        }
-        // The early first frame, when sent, is also the
-        // adopted show's start preview: the same picture
-        // carries over the guest's first render with no
-        // second decode and no visual step.
-        if let Some(image) = early_preview {
-            prepared.preview = Some(image);
-        // Never reveal a later animation step, a media poster or
-        // unsubstituted customer fields while the renderer starts.
-        } else if index_snapshot.is_none() && spec.personalize.is_none()
-            && prepared.build_damage.lost_slides == 0
-            && prepared
-                .doc
-                .slides
-                .get(from)
-                .is_some_and(|s| s.animations.is_empty() && s.transition.is_none())
-            && deckcraft_ui_egui::media::slide_media(&prepared.doc, from).is_empty()
-            && !prepared
-                .doc
-                .media
-                .iter()
-                .any(|m| m.content_type.eq_ignore_ascii_case("image/gif"))
-        {
-            let preview_started = Instant::now();
-            prepared.preview = spec
-                .pages
-                .get(from)
-                .and_then(|page| crate::local_render::cached_show_preview(page, local));
-            prepared.timings.preview_ms += preview_started.elapsed().as_millis();
         }
         crate::perf_log(&format!(
             "show.prepare pages={} read_ms={} check_ms={} build_ms={} preview_ms={} preview_ready_ms={} total_ms={} speculative={}",
@@ -465,17 +431,11 @@ pub(crate) struct PendingShow {
     audience_monitor: Option<usize>,
     /// The early first frame, once drawn: the start
     /// thumbnail opens instantly on the top layer, opaque
-    /// and contain-fitted — no fade-in, no host-page
-    /// crossfade (user ruling 2026-12-23, simplified form;
-    /// the bottom layer is untouched). The texture is the
-    /// downsampled (blurred) picture the stage later
-    /// crossfades out over the guest's sharp frame.
+    /// and contain-fitted — no transition animation (user
+    /// ruling 2026-12-23); the guest's sharp frame
+    /// replaces it directly at landing. Inherited whole
+    /// by a speculative retry.
     preview_texture: Option<egui::TextureHandle>,
-    /// A thumbnail frame has actually presented in the
-    /// audience window, so the landing keeps the picture.
-    /// Inherited whole by a speculative retry, like the
-    /// picture itself.
-    preview_presented: bool,
     preview_frame_logged: bool,
     cancelled: Arc<AtomicBool>,
     rx: mpsc::Receiver<(ShowModelStore, PreparedResult)>,
@@ -771,13 +731,9 @@ impl App {
                 // leave the host page up.
                 if pending.preview_texture.is_none() {
                     if let Ok((image, _slide_size)) = pending.preview_rx.try_recv() {
-                        // Downsampled once, here: the LINEAR
-                        // upscale is the blur the reveal later
-                        // sharpens out of.
-                        let blurred = crate::hosted_show::blurred_preview(&image);
                         pending.preview_texture = Some(ctx.load_texture(
                             "show-first-frame",
-                            blurred,
+                            image,
                             egui::TextureOptions::LINEAR,
                         ));
                     }
@@ -803,7 +759,7 @@ impl App {
                 // with black bars (no forced stretch, user
                 // ruling 2026-12-23), no fade-in. It holds until the
                 // guest lands in the same window and
-                // crossfades blur to clear. Escape or the
+                // replaces it directly. Escape or the
                 // window's close request cancels the wait.
                 if pending.audience_monitor.is_none() {
                     pending.audience_monitor = self.audience_monitor_index(
@@ -838,7 +794,6 @@ impl App {
                     ctx.request_repaint();
                     return PendingPoll::Waiting;
                 }
-                pending.preview_presented = true;
                 self.pending_show = Some(pending);
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 return PendingPoll::Presented;
@@ -881,7 +836,6 @@ impl App {
                 if let Some(next) = self.pending_show.as_mut() {
                     next.audience_monitor = pending.audience_monitor;
                     next.preview_texture = pending.preview_texture.take();
-                    next.preview_presented = pending.preview_presented;
                     next.preview_frame_logged = pending.preview_frame_logged;
                     next.queued_at = pending.queued_at;
                 }
@@ -890,12 +844,6 @@ impl App {
         }
         let queue_ms = pending.queued_at.elapsed().as_millis();
         let preload_hit = pending.preload_hit;
-        // The reveal handover: whether the thumbnail
-        // already presented opaque on the top layer, so
-        // the stage keeps that picture and crossfades it
-        // blur-to-clear (a ready preload adopted in the
-        // click frame arms it opaque instead).
-        let presented = pending.presented();
         let mut adopted: Option<(usize, ShowTimings, u128)> = None;
         let result = result.and_then(|ready| {
             let Some(ready) = ready else { return Ok(false) };
@@ -914,7 +862,6 @@ impl App {
                 ready.prepared,
                 request.mode,
                 from,
-                presented,
             )?;
             adopted = Some((pages, timings, adopt_ms));
             Ok(true)
@@ -952,13 +899,6 @@ impl App {
 }
 
 impl PendingShow {
-    /// Whether the thumbnail already presented opaque on
-    /// the top layer. Handed to the stage reveal at the
-    /// landing so the picture on screen is kept.
-    fn presented(&self) -> bool {
-        self.preview_presented
-    }
-
     fn spawn(
         local: Arc<local_store::LocalStore>,
         request: BarShow,
@@ -1004,7 +944,6 @@ impl PendingShow {
             preload_hit: false,
             audience_monitor: None,
             preview_texture: None,
-            preview_presented: false,
             preview_frame_logged: false,
             preview_rx,
             queued_at: Instant::now(),

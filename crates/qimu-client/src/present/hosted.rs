@@ -245,28 +245,26 @@ impl App {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
         let prepared = PreparedShow::build(&mut self.show_models, spec, &|| false)?;
-        self.adopt_prepared_show(title, prepared, mode, from, false)
+        self.adopt_prepared_show(title, prepared, mode, from)
             .map(|_| ())
     }
 
     /// Adopt a prepared deck into a fresh guest; returns the
     /// adopt segment's milliseconds (guest construction +
     /// document clone + start_show) for the show.start line.
-    /// `presented` says the pending wait already presented
-    /// the start thumbnail opaque on the top layer, so the
-    /// stage reveal keeps that exact picture and crossfades
-    /// it blur-to-clear over the guest, in the audience
-    /// window the pending wait already opened.
+    /// The pending wait's start thumbnail, when presented,
+    /// is replaced directly by the guest's sharp frame in
+    /// the same audience window — no transition animation
+    /// (user ruling 2026-12-23).
     fn adopt_prepared_show(
         &mut self,
         title: &str,
         prepared: PreparedShow,
         mode: DcMode,
         from: usize,
-        presented: bool,
     ) -> Result<u128, String> {
         let adopt_started = std::time::Instant::now();
-        let PreparedShow { doc, build_damage, notice, started, preview, timings: _ } = prepared;
+        let PreparedShow { doc, build_damage, notice, started, timings: _ } = prepared;
         let count = doc.slides.len();
         let from = clamp_start_page(from, count);
         // The show slot (view slots phase 3): a new show
@@ -295,7 +293,6 @@ impl App {
             Ok(show) => show,
             Err(e) => return Err(e),
         };
-        show.set_start_preview(from, preview, presented);
         show.set_audience_monitor(
             self.audience_monitor_index(matches!(mode, DcMode::Presenter)),
         );

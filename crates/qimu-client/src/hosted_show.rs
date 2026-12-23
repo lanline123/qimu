@@ -39,10 +39,10 @@
 
 mod stage;
 pub(crate) use stage::FALLBACK as SHOW_MATTE;
-/// The thumbnail blur shared with the pending wait
-/// (prepare.rs): the pending wait presents it opaque on
-/// the top layer, the stage crossfades it out blur-to-clear.
-pub(crate) use stage::{blurred_preview, contain_rect};
+/// Contain-fit geometry shared with the pending wait
+/// (prepare.rs), which presents the start thumbnail
+/// instantly in the audience window.
+pub(crate) use stage::contain_rect;
 
 use base64::Engine as _;
 use deckcraft_engine::Session;
@@ -363,27 +363,6 @@ impl HostedShow {
             presenter: matches!(mode, crate::DcMode::Presenter),
             audience_monitor: None,
         })
-    }
-
-    /// Hand the stage its start thumbnail. `presented`
-    /// says the pending wait already presented it opaque
-    /// on the top layer, so the reveal crossfade continues
-    /// from exactly that picture; otherwise it arms opaque
-    /// in the click frame. A picture that already presented
-    /// is kept even if the guest's start slide disagrees —
-    /// it is on screen either way, and dropping it would
-    /// flash its replacement; an unpresented picture for
-    /// the wrong slide is dropped.
-    pub fn set_start_preview(
-        &mut self,
-        from: usize,
-        preview: Option<egui::ColorImage>,
-        presented: bool,
-    ) {
-        if presented || self.app.show_slide() == Some(from) {
-            self.stage.preview = preview;
-            self.stage.presented = presented;
-        }
     }
 
     /// Which display the audience window covers (see
