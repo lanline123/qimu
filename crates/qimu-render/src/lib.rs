@@ -49,7 +49,11 @@ fn open(bytes: &[u8]) -> Result<deckcraft_model::Presentation, String> {
 
 fn open_named(name: &str, bytes: &[u8]) -> Result<deckcraft_model::Presentation, String> {
     warm_fonts();
-    deckcraft_engine::cmd::file::open_presentation(name, bytes).map_err(|e| e.to_string())
+    let doc = deckcraft_engine::cmd::file::open_presentation(name, bytes).map_err(|e| e.to_string())?;
+    // Embedded faces must render here too, not only in the editor/show Session path:
+    // thumbnails/PDF otherwise draw substitutes and the disk cache pins them.
+    deckcraft_engine::fonts::install_embedded_fonts(&doc);
+    Ok(doc)
 }
 
 /// Thumbnail cache epoch (audit2 E-N4): the cache key is the page
@@ -59,7 +63,7 @@ fn open_named(name: &str, bytes: &[u8]) -> Result<deckcraft_model::Presentation,
 /// this epoch subdirectory; when the renderer or the bundled font
 /// set changes materially, bump the epoch and every page re-renders
 /// once (the old epoch's files are simply never read again).
-pub const THUMB_EPOCH: &str = "r1";
+pub const THUMB_EPOCH: &str = "r2";
 
 pub fn epoch_dir(cache_dir: &Path) -> std::path::PathBuf {
     cache_dir.join(THUMB_EPOCH)

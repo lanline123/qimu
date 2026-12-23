@@ -557,6 +557,19 @@ fn merge_one(doc: &mut Presentation, src: &Presentation) -> Result<(), String> {
         };
         media_map.insert(item.id, new);
     }
+    // Embedded fonts: later fragments' lists join too (media remapped), or only the
+    // first fragment's embedded faces would ever install for the show.
+    for ef in &src.embedded_fonts {
+        let mut ef = ef.clone();
+        for slot in [&mut ef.regular, &mut ef.bold, &mut ef.italic, &mut ef.bold_italic] {
+            if let Some(id) = slot {
+                *id = media_map.get(id).copied().unwrap_or(*id);
+            }
+        }
+        if !doc.embedded_fonts.iter().any(|x| x.typeface == ef.typeface && x.faces() == ef.faces()) {
+            doc.embedded_fonts.push(ef);
+        }
+    }
     // The fragment's masters (with their layouts), each
     // under fresh ids, once per fragment — assembly
     // imports every fragment's master chain the same way.
