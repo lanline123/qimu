@@ -905,20 +905,27 @@ impl LocalStore {
             };
             let item_id =
                 store.publish_local_release(index_id, branch, &selected, &self.owner.id)?;
-            // The showroom anchor always presents the
-            // numerically greatest release, so re-publishing
-            // an old version does not move what the show
-            // presents. The receipt must name both tags or
-            // the success message implies the old version
-            // just became the presentation.
+            // The showroom anchor presents the default
+            // release when one is set, else the numerically
+            // greatest; re-publishing an old version does
+            // not move what the show presents either way.
+            // The receipt must name both tags or the
+            // success message implies the old version just
+            // became the presentation — and the presenting
+            // tag is the anchor's, not the history head's,
+            // which differ once a default version stands.
             let published_tag = store
                 .release_tag_for(index_id, branch, &selected)?
                 .map(|t| t.tag)
                 .unwrap_or_default();
+            let anchor = store
+                .get_showroom(&item_id)?
+                .and_then(|item| item.canon_index_id);
             let presenting_tag = store
                 .showroom_release_history(&item_id)?
-                .first()
-                .map(|t| t.tag.clone())
+                .into_iter()
+                .find(|t| Some(&t.id) == anchor.as_ref())
+                .map(|t| t.tag)
                 .unwrap_or_default();
             (item_id, published_tag, presenting_tag)
         };

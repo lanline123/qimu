@@ -1019,7 +1019,7 @@ impl App {
                 let published = s(&row, "published_tag");
                 let presenting = s(&row, "presenting_tag");
                 self.msg = if !presenting.is_empty() && presenting != published {
-                    crate::tr("已发布到本机演示「{title}」：本次发布 {published}，演示当前呈现最新版 {presenting}，在演示厅「我的」· 本地演示")
+                    crate::tr("已发布到本机演示「{title}」：本次发布 {published}，演示当前呈现 {presenting}，在演示厅「我的」· 本地演示")
                         .replace("{title}", &s(&row, "title"))
                         .replace("{published}", &published)
                         .replace("{presenting}", &presenting)
