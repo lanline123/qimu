@@ -323,4 +323,14 @@ pub(super) fn apply_modern_style(ctx: &egui::Context) {
     // Dialog bodies take the prototype's .modal-body padding (20px).
     style.spacing.window_margin = egui::Margin::same(20);
     ctx.set_global_style(style);
+    // Wheel amplitude (user report 2026-12-24: content pages scroll
+    // unsmoothly, amplitude wants adjusting). The fork default is
+    // 40 pt per line; Windows reports one wheel notch as 3 lines
+    // (system setting), so a notch jumped 120 pt — half a card —
+    // with the smoothing tail quantised by the idle frame cadence
+    // (see the repaint pump in main.rs `ui`). 32 pt/line makes a
+    // notch ≈96 pt, in line with desktop browsers, and applies to
+    // every ScrollArea at once (card walls, lists, trees) because
+    // it lives in the global input options, not per area.
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = 32.0);
 }

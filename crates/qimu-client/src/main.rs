@@ -2442,6 +2442,22 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Wheel-smoothing pump (user report 2026-12-24: content
+        // pages scroll unsmoothly). The fork spreads a discrete
+        // wheel notch over several frames (exponential smoothing
+        // in its wheel state), but nothing requests the follow-up
+        // frames: ScrollArea only repaints for kinetic coasting
+        // and target animations, and this window's idle cadence
+        // is the 1.5 s external-change poll. The smoothing tail
+        // therefore landed in chunks at the next input event or
+        // poll tick instead of animating. While smoothed delta
+        // is still draining, keep frames coming; the delta reads
+        // zero once drained (checked here, before any ScrollArea
+        // consumes it), so this stops on its own. Ctrl+scroll
+        // zoom produces no scroll delta and does not spin.
+        if ui.ctx().input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO) {
+            ui.ctx().request_repaint();
+        }
         self.poll_local_backup(ui);
         // #106 font probe (markers only): bracket the part of the
         // frame that runs BEFORE the editor overlay draws.
