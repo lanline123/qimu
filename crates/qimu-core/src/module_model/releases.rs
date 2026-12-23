@@ -500,6 +500,13 @@ impl Store {
 
     pub fn set_showroom_default_release(&self, show: &str, id: Option<&str>) -> Result<(), String> {
         let tx = self.conn.unchecked_transaction().map_err(db)?;
+        // Clearing the default (id None) validates the
+        // show too: without this, a missing or versionless
+        // show died inside sync_release_anchor with a raw
+        // no-rows SQLite error.
+        if self.showroom_release_history(show)?.is_empty() {
+            return Err("演示版本不存在".into());
+        }
         if let Some(id) = id {
             self.get_showroom_release(show, id)?
                 .ok_or("演示版本不存在")?;
@@ -667,7 +674,9 @@ impl Store {
         tx.execute("INSERT INTO module_index_entries SELECT ?1,position,module_id,version_id,language,policy_json,entry_json
             FROM module_index_entries WHERE commit_id=?2",params![head,source]).map_err(db)?;
         if !independent {
-            for t in self.showroom_release_history(show)? {
+            let history = self.showroom_release_history(show)?;
+            let release_ids: Vec<String> = history.iter().map(|t| t.id.clone()).collect();
+            for t in history {
                 if self.release_source_index(&t.id)?.is_some() {
                     return Err("此演示仍有关联索引".into());
                 }
@@ -689,7 +698,32 @@ impl Store {
                 )
                 .map_err(db)?;
             }
-            self.sync_release_anchor(show)?;
+            // The same releases may be linked from another
+            // owner's show; a shared-commit copy moved the
+            // tag's commit, so every linked show's anchor
+            // re-syncs, not only the rebuilding one — else
+            // the other show presents through a stale
+            // canon_commit_id its tag no longer names.
+            let mut linked: Vec<String> = Vec::new();
+            for release_id in &release_ids {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT DISTINCT showroom_id FROM showroom_releases WHERE release_id=?1",
+                    )
+                    .map_err(db)?;
+                let rows = stmt
+                    .query_map([release_id], |r| r.get::<_, String>(0))
+                    .map_err(db)?;
+                for row in rows {
+                    let linked_show = row.map_err(db)?;
+                    if !linked.contains(&linked_show) {
+                        linked.push(linked_show);
+                    }
+                }
+            }
+            for linked_show in &linked {
+                self.sync_release_anchor(linked_show)?;
+            }
         }
         tx.commit().map_err(db)?;
         Ok(id)

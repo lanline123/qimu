@@ -505,3 +505,121 @@ fn trashing_a_history_version_deck_bins_the_show_itself() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn default_release_folder_inheritance_and_remove_version() {
+    let (root, mut s, index, first) = seed("release-default-folder");
+    let parent = s.create_folder("一级", None, "index", None).unwrap();
+    let child = s
+        .create_folder("二级", Some(&parent.id), "index", None)
+        .unwrap();
+    s.update_module_index(&index, "主索引", &child.id, "").unwrap();
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    // The show inherits the index folder path, mirrored
+    // into the showroom tree by name.
+    let folders = s.list_folders().unwrap();
+    let show_folder = s.get_showroom(&show).unwrap().unwrap().folder_id.unwrap();
+    let leaf = folders.iter().find(|f| f.id == show_folder).unwrap();
+    assert_eq!((leaf.scope.as_str(), leaf.name.as_str()), ("showroom", "二级"));
+    let leaf_parent = folders
+        .iter()
+        .find(|f| Some(&f.id) == leaf.parent_id.as_ref())
+        .unwrap();
+    assert_eq!(
+        (leaf_parent.scope.as_str(), leaf_parent.name.as_str()),
+        ("showroom", "一级")
+    );
+    let entries = s.read_module_index_entries(&first).unwrap();
+    let next = s
+        .commit_module_index_entries(&index, "main", "tester", "第二版", &entries)
+        .unwrap();
+    s.publish_local_release(&index, "main", &next, "tester")
+        .unwrap();
+    assert_eq!(
+        s.get_showroom(&show).unwrap().unwrap().canon_commit_id.as_deref(),
+        Some(next.as_str())
+    );
+    // Default version pins presentation to the old
+    // release across a republish; clearing returns to
+    // the numeric latest.
+    let history = s.showroom_release_history(&show).unwrap();
+    let old = history.iter().find(|t| t.commit_id == first).unwrap().id.clone();
+    s.set_showroom_default_release(&show, Some(&old)).unwrap();
+    assert_eq!(
+        s.get_showroom(&show).unwrap().unwrap().canon_commit_id.as_deref(),
+        Some(first.as_str())
+    );
+    s.publish_local_release(&index, "main", &next, "tester")
+        .unwrap();
+    assert_eq!(
+        s.get_showroom(&show).unwrap().unwrap().canon_commit_id.as_deref(),
+        Some(first.as_str())
+    );
+    s.set_showroom_default_release(&show, None).unwrap();
+    assert_eq!(
+        s.get_showroom(&show).unwrap().unwrap().canon_commit_id.as_deref(),
+        Some(next.as_str())
+    );
+    let err = s.set_showroom_default_release("show_missing", None).unwrap_err();
+    assert!(err.contains("演示版本不存在"), "{err}");
+    // Removing a version unlinks it from the show only;
+    // the index Tag stands.
+    s.remove_showroom_release(&show, &old).unwrap();
+    assert_eq!(s.showroom_release_history(&show).unwrap().len(), 1);
+    assert!(s
+        .module_index_commit_graph(&index)
+        .unwrap()["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["tag"] == "v1.0.0"));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn restoring_index_resyncs_other_owners_show_anchor() {
+    let (root, mut s, index, first) = seed("release-restore-other");
+    s.fork_module_index_commit(&index, "dev", &first).unwrap();
+    let dev_show = s
+        .publish_local_release(&index, "dev", &first, "tester")
+        .unwrap();
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let other = s
+        .publish_local_release(&index, "main", &first, "other")
+        .unwrap();
+    let release = s.showroom_release_history(&show).unwrap()[0].id.clone();
+    s.delete_module_index(&index).unwrap();
+    s.purge_module_index(&index).unwrap();
+    // The purged index is rebuilt from the show; the
+    // shared commit is copied, and the other owner's
+    // show (same release linked) must present through
+    // the copy, not the stale pre-copy commit.
+    let rebuilt = s
+        .index_from_release(&show, &release, false, "grp-a", "tester")
+        .unwrap();
+    assert_ne!(rebuilt, index);
+    let tag_commit = s.showroom_release_history(&show).unwrap()[0]
+        .commit_id
+        .clone();
+    let other_item = s.get_showroom(&other).unwrap().unwrap();
+    assert_eq!(other_item.canon_commit_id.as_deref(), Some(tag_commit.as_str()));
+    assert_eq!(
+        s.read_canon_presentation(&release, other_item.canon_commit_id.as_deref(), None)
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    // The dev show keeps presenting the original commit.
+    assert_eq!(
+        s.get_showroom(&dev_show).unwrap().unwrap().canon_commit_id.as_deref(),
+        Some(first.as_str())
+    );
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
