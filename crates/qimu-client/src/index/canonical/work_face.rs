@@ -779,7 +779,9 @@ impl App {
                             let mut dummy: Vec<CanonicalAction> = Vec::new();
                             let inner_w = (press.size.x - 27.0).max(0.0);
                             ui.scope_builder(
-                                egui::UiBuilder::new().max_rect(rect),
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .id_salt("entry-float"),
                                 |ui| {
                                     ui.set_opacity(DRAG_FLOAT_OPACITY);
                                     self.canonical_entry_card_ui(
@@ -805,6 +807,20 @@ impl App {
                                 crate::page_ref_state::ActivationTarget::Card(c)
                                     if c.reference_id == entry_id
                             );
+                            if card.missing_translation {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    6.0,
+                                    egui::Stroke::new(
+                                        1.5,
+                                        faded(
+                                            palette_color(CHIP_ORANGE_FG),
+                                            DRAG_FLOAT_OPACITY,
+                                        ),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                             if framed {
                                 ui.painter().rect_stroke(
                                     rect,
@@ -814,6 +830,17 @@ impl App {
                                         faded(ACCENT, DRAG_FLOAT_OPACITY),
                                     ),
                                     egui::StrokeKind::Inside,
+                                );
+                            }
+                            if self.page_ref.clipboard.is_cut(
+                                crate::page_ref_state::ClipPayloadKind::Entries,
+                                &entry_id,
+                            ) {
+                                paint_cut_state(
+                                    ui,
+                                    rect,
+                                    CARD_RADIUS as f32,
+                                    framed,
                                 );
                             }
                         }

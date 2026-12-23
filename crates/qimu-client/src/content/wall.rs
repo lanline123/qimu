@@ -2207,14 +2207,46 @@ impl App {
         {
             if gate.armed {
                 if let Some((name, cover, strategy)) = tiles.get(from) {
-                    let face = DragFloatFace {
-                        title: name.clone(),
-                        cover: cover.clone(),
-                        extra_tags: vec![strategy.clone()],
-                        ..Default::default()
-                    };
+                    // The tile itself floats (same ruling as
+                    // #20.1.1: no face change while dragging):
+                    // thumbnail + caption at the press size,
+                    // faded, over the shared shadow — not a
+                    // standard card.
                     let rect = drag_ghost_rect(pos, grab, size, ui.clip_rect());
-                    self.paint_drag_float(ui, rect, &face, 1);
+                    let painter = ui.painter();
+                    for (dy, alpha) in [(10.0, 0.10), (6.0, 0.12), (3.0, 0.14)] {
+                        painter.rect_filled(
+                            rect.translate(egui::vec2(0.0, dy)),
+                            CARD_RADIUS as f32,
+                            faded(egui::Color32::BLACK, alpha),
+                        );
+                    }
+                    let page = ShowroomPage {
+                        version_id: cover.clone(),
+                        slot: 0,
+                        note: String::new(),
+                        lang: String::new(),
+                    };
+                    let caption = format!("{}. {} \u{b7} {}", from + 1, name, strategy);
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .id_salt("pick-sort-float"),
+                        |ui| {
+                            ui.set_opacity(DRAG_FLOAT_OPACITY);
+                            ui.vertical(|ui| {
+                                ui.set_width(size.x);
+                                self.showroom_page_thumbnail(
+                                    ui, &page, size.x, false, false, None,
+                                );
+                                ui.label(
+                                    egui::RichText::new(caption)
+                                        .size(11.0)
+                                        .color(palette_color(TEXT_FAINT)),
+                                );
+                            });
+                        },
+                    );
                 }
                 if ui.input(|i| i.pointer.primary_released()) {
                     // The placeholder seat is the drop.
