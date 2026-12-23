@@ -1162,6 +1162,8 @@ impl App {
         self.my_id.clear();
         self.thumbs.clear();
         self.stage_slides.clear();
+        self.show_preload = None;
+        self.show_models.release_cached_models();
         // Review face: processed records and any open detail
         // frame (its deck is an org submission's source index).
         self.review = ReviewState::new();

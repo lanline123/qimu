@@ -1006,6 +1006,9 @@ struct App {
     frames: u64,
     screenshot_path: Option<String>,
     screenshot_done: bool,
+    show_idle_since: Option<std::time::Instant>,
+    cache_trim_done: bool,
+    cache_trim_at: Option<std::time::Instant>,
     thumbs: ThumbCache,
     stage_slides: StageSlides,
     /// Stage content-hash memo (perf P3, thumbs.rs
@@ -1014,9 +1017,9 @@ struct App {
     stage_hash_memo: std::collections::HashMap<String, Option<String>>,
     stage_hash_memo_stamp: Option<(u64, i64)>,
     icon_tex: std::collections::HashMap<&'static str, egui::TextureHandle>,
-    thumb_tx: std::sync::mpsc::Sender<(String, Option<(u32, u32, Vec<u8>)>)>,
+    thumb_tx: std::sync::mpsc::SyncSender<(String, Option<(u32, u32, Vec<u8>)>)>,
     thumb_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
-    stage_tx: std::sync::mpsc::Sender<(String, Option<(u32, u32, Vec<u8>)>)>,
+    stage_tx: std::sync::mpsc::SyncSender<(String, Option<(u32, u32, Vec<u8>)>)>,
     stage_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
     pdf_view: Option<PdfView>,
     pdf_tx: std::sync::mpsc::Sender<(
@@ -1455,8 +1458,10 @@ impl App {
             (local, local_open_error)
         };
         let local = local.map(std::sync::Arc::new);
-        let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
-        let (stage_tx, stage_rx) = std::sync::mpsc::channel();
+        // Backpressure for decoded pixels. Only render workers send;
+        // the UI drains up to one batch per frame without blocking.
+        let (thumb_tx, thumb_rx) = std::sync::mpsc::sync_channel(8);
+        let (stage_tx, stage_rx) = std::sync::mpsc::sync_channel(2);
         let (pdf_tx, pdf_rx) = std::sync::mpsc::channel();
         let (upd_tx, upd_rx) = std::sync::mpsc::channel();
         let (translate_tx, translate_rx) = std::sync::mpsc::channel();
@@ -1632,6 +1637,9 @@ impl App {
             frames: 0,
             screenshot_path: std::env::var("QIMU_SCREENSHOT").ok(),
             screenshot_done: false,
+            show_idle_since: None,
+            cache_trim_done: false,
+            cache_trim_at: None,
             thumbs: ThumbCache::new(),
             stage_slides: StageSlides::new(),
             stage_hash_memo: std::collections::HashMap::new(),
@@ -2356,6 +2364,7 @@ impl eframe::App for App {
         if ctx.viewport_id() != egui::ViewportId::ROOT {
             return;
         }
+        self.trim_inactive_views(ctx);
         if let Some(h) = &mut self.view_slots.show {
             h.logic(ctx);
         }

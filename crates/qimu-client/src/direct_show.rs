@@ -84,10 +84,11 @@ pub const MERGER_VERSION: u32 = 2;
 
 /// L1 page-model budget (design §2.2 default): summed media
 /// bytes of the cached page fragments; LRU past this.
-const L1_MEDIA_BUDGET: usize = 256 << 20;
+const L1_MEDIA_BUDGET: usize = 96 << 20;
+const L1_PAGE_LIMIT: usize = 192;
 /// L2 whole-deck budget (design §2.2 default): most recent
 /// decks kept.
-const L2_DECK_KEEP: usize = 4;
+const L2_DECK_KEEP: usize = 1;
 
 /// The direct path's master switch (see the module doc:
 /// default ON since the 2026-12-01 ruling; the env var
@@ -319,6 +320,19 @@ impl ShowModelStore {
             l1_bytes: 0,
             l2: Vec::new(),
             stats: DirectStats::default(),
+        }
+    }
+
+    pub fn has_cached_models(&self) -> bool {
+        !self.l1.is_empty() || !self.l2.is_empty()
+    }
+
+    pub fn release_cached_models(&mut self) {
+        if self.has_cached_models() {
+            self.l1.clear();
+            self.l1_order.clear();
+            self.l1_bytes = 0;
+            self.l2.clear();
         }
     }
 
@@ -603,7 +617,7 @@ impl ShowModelStore {
             self.l1_order.push_back(fp);
         }
         self.l1_bytes += frag.media_bytes;
-        while self.l1_bytes > L1_MEDIA_BUDGET && self.l1_order.len() > 1 {
+        while self.l1_bytes > L1_MEDIA_BUDGET || self.l1_order.len() > L1_PAGE_LIMIT {
             let Some(old_fp) = self.l1_order.pop_front() else {
                 break;
             };

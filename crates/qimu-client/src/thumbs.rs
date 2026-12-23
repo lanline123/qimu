@@ -15,96 +15,11 @@ pub(super) enum ThumbState {
     Failed(std::time::Instant),
 }
 
-/// Bounded LRU over the #406 high-resolution stage renders
-/// (perf line P2, 2026-12-03). The stage map used to be wiped
-/// whole the moment it reached 24 entries — every live stage
-/// texture dropped at once and the visible page fell back to
-/// its thumbnail until the re-render landed. The map now
-/// holds up to STAGE_SLIDES_CAP entries and evicts only the
-/// least recently used one(s) on insert; a Ready hit in
-/// stage_slide() touches its key, so the page on screen is
-/// never the eviction candidate. `get` keeps the HashMap
-/// signature the call sites already use; `retain` mirrors
-/// HashMap::retain for the post-save purge in full_editor.
-pub(super) struct StageSlides {
-    map: std::collections::HashMap<String, (ThumbState, u64)>,
-    /// Recency clock (perf P3, 2026-12-19): every touch /
-    /// insert stamps its entry with the next tick, so
-    /// recency is a per-entry number instead of a queue
-    /// position. The queue form made touch() — called on
-    /// every Ready hit, every frame the page is drawn —
-    /// a linear scan plus a memmove over the whole order
-    /// vec, with the visible entries sitting at the far
-    /// end; the tick form is one hash lookup. Eviction
-    /// scans for the smallest tick, but only on insert
-    /// past the cap.
-    clock: u64,
-}
-
-/// Stage texture cache ceiling (entries, not bytes): twice
-/// the old wipe threshold, so a working set of recently
-/// viewed pages survives while the GPU texture total stays
-/// bounded — one stage render is at most 2560px wide.
-const STAGE_SLIDES_CAP: usize = 48;
-
-impl StageSlides {
-    pub(super) fn new() -> Self {
-        StageSlides {
-            map: std::collections::HashMap::new(),
-            clock: 0,
-        }
-    }
-
-    pub(super) fn get(&self, key: &str) -> Option<&ThumbState> {
-        self.map.get(key).map(|(state, _)| state)
-    }
-
-    /// Mark `key` as most recently used (stage_slide's Ready
-    /// hits: the page being looked at must age out last).
-    pub(super) fn touch(&mut self, key: &str) {
-        self.clock += 1;
-        if let Some((_, tick)) = self.map.get_mut(key) {
-            *tick = self.clock;
-        }
-    }
-
-    pub(super) fn insert(&mut self, key: String, state: ThumbState) {
-        let fresh = !self.map.contains_key(&key);
-        self.clock += 1;
-        let tick = self.clock;
-        self.map.insert(key, (state, tick));
-        if fresh {
-            while self.map.len() > STAGE_SLIDES_CAP {
-                let victim = self
-                    .map
-                    .iter()
-                    .min_by_key(|(_, (_, tick))| *tick)
-                    .map(|(k, _)| k.clone());
-                match victim {
-                    Some(old) => {
-                        self.map.remove(&old);
-                    }
-                    None => break,
-                }
-            }
-        }
-    }
-
-    pub(super) fn retain(
-        &mut self,
-        mut f: impl FnMut(&String, &mut ThumbState) -> bool,
-    ) {
-        self.map.retain(|k, (state, _)| f(k, state));
-    }
-
-    /// Session-reset wipe (session.rs clears every cache on
-    /// sign-out / library close). This is the deliberate
-    /// empty-everything call, distinct from the per-insert
-    /// LRU eviction above.
-    pub(super) fn clear(&mut self) {
-        self.map.clear();
-    }
-}
+/// Both caches account for decoded pixels. A single high-resolution
+/// stage image can be much larger than an entire screen of thumbnails.
+pub(super) type StageSlides = TextureCache<{ 64 << 20 }, 12>;
+const THUMB_ENTRIES: usize = 2048;
+pub(super) type ThumbCache = TextureCache<{ 96 << 20 }, THUMB_ENTRIES>;
 
 /// Bounded LRU over the in-memory thumbnail textures
 /// (`App.thumbs`, render-fix 2026-12-03). The map used to
@@ -124,9 +39,9 @@ impl StageSlides {
 /// never a broken frame. `get` / `insert` / `retain` /
 /// `clear` keep the HashMap signatures the call sites
 /// already use.
-pub(super) struct ThumbCache {
+pub(super) struct TextureCache<const BYTES: usize, const ENTRIES: usize> {
     map: std::collections::HashMap<String, (ThumbState, u64)>,
-    /// Recency clock, the StageSlides tick form (perf P3,
+    /// Recency clock (perf P3,
     /// 2026-12-19): touch() runs on every Ready hit of
     /// every visible card every frame, and the queue form
     /// scanned + memmoved an order vec that grows to the
@@ -140,21 +55,6 @@ pub(super) struct ThumbCache {
     bytes: usize,
 }
 
-/// Resident decoded-texture budget for the thumbnail
-/// cache: 256 MB. A 0.75-scale thumbnail texture is about
-/// 2 MB, so the budget holds a hundred-plus recent pages —
-/// several wall screens' worth — while a long session of
-/// flipping through thousands of cards can no longer pin
-/// every texture it ever decoded.
-const THUMB_CACHE_CAP_BYTES: usize = 256 << 20;
-
-/// Entry ceiling alongside the byte budget: Loading and
-/// Failed entries carry no texture bytes, so without it a
-/// session could still accumulate one map row per key it
-/// ever asked about. Far above any plausible in-flight +
-/// recently-failed working set.
-const THUMB_CACHE_CAP_ENTRIES: usize = 2048;
-
 fn thumb_state_bytes(state: &ThumbState) -> usize {
     match state {
         ThumbState::Ready(t) => {
@@ -165,9 +65,9 @@ fn thumb_state_bytes(state: &ThumbState) -> usize {
     }
 }
 
-impl ThumbCache {
+impl<const BYTES: usize, const ENTRIES: usize> TextureCache<BYTES, ENTRIES> {
     pub(super) fn new() -> Self {
-        ThumbCache {
+        Self {
             map: std::collections::HashMap::new(),
             clock: 0,
             bytes: 0,
@@ -196,19 +96,21 @@ impl ThumbCache {
             self.bytes -= thumb_state_bytes(&old);
         }
         self.bytes += new_bytes;
+        self.trim(BYTES, Some(&key));
+    }
+
+    fn trim(&mut self, budget: usize, protect: Option<&str>) {
         // Evict LRU-first until both budgets hold. The
         // just-inserted key and every Loading (in-flight)
         // entry are exempt; if everything resident is
         // exempt, the cache overflows softly rather than
         // dropping a render someone is waiting for.
-        while self.bytes > THUMB_CACHE_CAP_BYTES
-            || self.map.len() > THUMB_CACHE_CAP_ENTRIES
-        {
+        while self.bytes > budget || self.map.len() > ENTRIES {
             let victim = self
                 .map
                 .iter()
                 .filter(|(k, (state, _))| {
-                    k.as_str() != key.as_str()
+                    Some(k.as_str()) != protect
                         && !matches!(state, ThumbState::Loading)
                 })
                 .min_by_key(|(_, (_, tick))| *tick)
@@ -218,8 +120,9 @@ impl ThumbCache {
                     if let Some((old, _)) = self.map.remove(&v) {
                         self.bytes -= thumb_state_bytes(&old);
                     }
-                    THUMB_EVICTIONS
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if ENTRIES == THUMB_ENTRIES {
+                        THUMB_EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 None => break,
             }
@@ -299,7 +202,7 @@ fn premultiply_rgba(rgba: &mut [u8]) {
 /// usual bounded-retry Failed.
 fn decode_png_rgba(bytes: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory(&bytes).ok()?;
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     let mut raw = rgba.into_raw();
     premultiply_rgba(&mut raw);
@@ -684,7 +587,7 @@ impl App {
                                 }
                                 let img = image::load_from_memory(&bytes).ok()?;
                                 let img = img.thumbnail(960, 960);
-                                let rgba = img.to_rgba8();
+                                let rgba = img.into_rgba8();
                                 let (w, h) = rgba.dimensions();
                                 // Same premultiplied channel
                                 // shape as decode_png_rgba
@@ -1563,5 +1466,85 @@ impl App {
         // / hover strokes keep their seat and width.
         paint_focus_ring(ui, &resp, 6.0);
         resp
+    }
+}
+
+impl App {
+    /// Let brief trips through Home reuse the previous view. A settled
+    /// Home screen needs only its recent thumbnails. Never evict a live
+    /// show's models or disrupt an editor, pending job or in-flight image.
+    pub(super) fn trim_inactive_views(&mut self, ctx: &egui::Context) {
+        use std::time::{Duration, Instant};
+        let playing = self.view_slots.show.is_some() || self.pending_show.is_some();
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        // A quick replay should still hit the whole-deck cache. After a
+        // longer pause the index detail needs only the thumbnail textures.
+        if playing || !self.show_models.has_cached_models() {
+            self.show_idle_since = None;
+        } else {
+            let since = self.show_idle_since.get_or_insert_with(Instant::now);
+            let remaining = Duration::from_secs(30).saturating_sub(since.elapsed());
+            if minimized || remaining.is_zero() {
+                self.show_models.release_cached_models();
+                self.show_idle_since = None;
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
+        if playing || !self.overlays.is_empty() || (!minimized && self.page != Page::Home) {
+            self.cache_trim_at = None;
+            self.cache_trim_done = false;
+            return;
+        }
+        // Trim once per visit so larger layouts won't keep evicting
+        // their own visible thumbnails on each frame.
+        if self.cache_trim_done {
+            return;
+        }
+        if !minimized {
+            let since = self.cache_trim_at.get_or_insert_with(Instant::now);
+            let remaining = Duration::from_secs(8).saturating_sub(since.elapsed());
+            if !remaining.is_zero() {
+                ctx.request_repaint_after(remaining);
+                return;
+            }
+        }
+        self.cache_trim_done = true;
+        self.thumbs.trim(24 << 20, None);
+        self.stage_slides.trim(0, None);
+        self.show_preload = None;
+        self.show_models.release_cached_models();
+    }
+}
+
+#[cfg(test)]
+mod texture_budget_tests {
+    use super::*;
+
+    fn texture(ctx: &egui::Context, side: usize) -> ThumbState {
+        ThumbState::Ready(ctx.load_texture(
+            "budget",
+            egui::ColorImage::filled([side, side], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        ))
+    }
+
+    #[test]
+    fn replacement_evicts_oldest_pixels_but_not_loading_jobs() {
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::<32, 8>::new();
+        cache.insert("pending".into(), ThumbState::Loading);
+        cache.insert("a".into(), texture(&ctx, 2));
+        cache.insert("b".into(), texture(&ctx, 2));
+        cache.touch("a");
+        cache.insert("c".into(), ThumbState::Loading);
+        cache.insert("c".into(), texture(&ctx, 2));
+        assert!(cache.get("a").is_some() && cache.get("b").is_none());
+        assert_eq!(cache.bytes, 32);
+        cache.insert("huge".into(), texture(&ctx, 4));
+        assert_eq!(cache.bytes, 64);
+        cache.trim(0, None);
+        assert_eq!(cache.bytes, 0);
+        assert!(matches!(cache.get("pending"), Some(ThumbState::Loading)));
     }
 }

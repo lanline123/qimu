@@ -470,6 +470,7 @@ impl App {
         let Some((title, versions, from)) = target.filter(|(_, v, _)| {
             crate::direct_show::direct_show_enabled()
                 && self.pending_show.is_none()
+                && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
                 && !v.is_empty()
                 && v.len() <= 8
         }) else {

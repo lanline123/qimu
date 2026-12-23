@@ -1429,6 +1429,15 @@ fn index_direct_show_matches_export_and_preserves_frozen_notes() {
         assert_eq!(expected.get_or_insert_with(|| result.clone()), &result);
     }
     assert_eq!(models.stats.l2_hits, 1);
+    assert!(models.has_cached_models());
+    models.release_cached_models();
+    assert!(!models.has_cached_models());
+    let (fresh, _) = App::local_index_show_spec(&local, &id, &selection, &|| false).unwrap();
+    assert!(!models.deck_cached(&fresh));
+    let misses = models.stats.l1_misses;
+    let (rebuilt, _) = models.build(&fresh, &|| false).unwrap();
+    assert!(models.stats.l1_misses > misses);
+    assert_eq!(rebuilt.slides[0].notes.text(), "page-11");
     let history = serde_json::json!({"commit_id":commit,"language":"zh"});
     let (spec, _) = App::local_index_show_spec(&local, &id, &history, &|| false).unwrap();
     local.store.lock().unwrap().set_module_page_notes_text(&spec.pages[0].page_id, "edited").unwrap();
