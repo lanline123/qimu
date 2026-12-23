@@ -22,6 +22,7 @@ mod unit_notes;
 mod unit_text;
 mod content_light;
 mod control;
+mod exit_guard;
 mod deck_bar;
 mod direct_show;
 mod drag;
@@ -484,6 +485,7 @@ enum TranslateEvent {
 }
 
 struct App {
+    exit_guard: exit_guard::ExitGuard,
     server: String,
     current_server_name: String,
     username: String,
@@ -1482,6 +1484,7 @@ impl App {
         let lan_service = lan_share::LanService::new(lan_share_on);
         let lan_pending = lan_share::load_lan_pending();
         let mut app = App {
+            exit_guard: Default::default(),
             server: env_login_seed().0,
             current_server_name: String::new(),
             username: env_login_seed().1,
@@ -2370,6 +2373,7 @@ impl eframe::App for App {
         if ctx.viewport_id() != egui::ViewportId::ROOT {
             return;
         }
+        self.guard_root_close(ctx);
         self.trim_inactive_views(ctx);
         if let Some(h) = &mut self.view_slots.show {
             h.logic(ctx);
@@ -3161,6 +3165,7 @@ impl eframe::App for App {
         // modal. Draw the picker last so its controls work above that panel.
         self.pptx_export_ui(ui.ctx());
         self.force_change_pw_ui(ui);
+        self.exit_prompt_ui(ui.ctx());
     }
 }
 impl App {
@@ -3169,7 +3174,8 @@ impl App {
     /// the top overlay first (with the page editor's unsaved
     /// guard) and never touches the frame stacks below.
     fn overlay_stack_ui(&mut self, ui: &mut egui::Ui, screen: egui::Rect) {
-        if self.pptx_export.is_none()
+        if self.exit_guard.prompt.is_none()
+            && self.pptx_export.is_none()
             && ui.input(|i| i.key_pressed(egui::Key::Escape))
             && !self.overlays.is_empty()
         {

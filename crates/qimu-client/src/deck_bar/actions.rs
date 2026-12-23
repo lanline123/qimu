@@ -2815,21 +2815,21 @@ impl App {
     /// landing needs &mut App while the state borrows it) and
     /// always put back: the full editor stays open across saves,
     /// and a failed landing keeps it dirty via save_failed.
-    fn deckbar_save_block(&mut self) {
+    pub(crate) fn deckbar_save_block(&mut self) -> bool {
         let Some(pos) = self
             .overlays
             .iter()
             .rposition(|o| matches!(o, Overlay::PageEdit(_)))
         else {
-            return;
+            return false;
         };
         if !matches!(self.overlays.last(), Some(Overlay::PageEdit(_))) {
-            return; // a confirm dialog sits over the editor
+            return false; // a confirm dialog sits over the editor
         }
         let mut overlay = self.overlays.remove(pos);
         let Overlay::PageEdit(pe) = &mut overlay else {
             self.overlays.insert(pos, overlay);
-            return;
+            return false;
         };
         if pe.readonly {
             // Read-only session (phase 2): the save cluster
@@ -2837,7 +2837,7 @@ impl App {
             // click answers with why, not silence.
             self.msg = tr("只读打开：修改不会保存").into();
             self.overlays.insert(pos, overlay);
-            return;
+            return false;
         }
         if pe.dirty() {
             match pe.core.export_bytes() {
@@ -2850,7 +2850,9 @@ impl App {
                 }
             }
         }
+        let saved = !pe.save_failed;
         self.overlays.insert(pos, overlay);
+        saved
     }
 }
 

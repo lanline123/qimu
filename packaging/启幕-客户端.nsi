@@ -14,6 +14,7 @@ SetCompressor zlib
 SetCompressor lzma
 !endif
 
+!define MUI_CUSTOMFUNCTION_ABORT QimuClearRequest
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 
@@ -40,24 +41,73 @@ VIAddVersionKey "LegalCopyright" "启幕"
 !define MUI_ICON "qimu.ico"
 !define MUI_UNICON "qimu.ico"
 
+!include "nsDialogs.nsh"
+!include "WinMessages.nsh"
+
+Var ClientWindow
+Var ClientState
+Var PromptWindow
+Var PromptState
+Var PromptText
+Var ActionButton
+Var WaitTicks
+Var ReadyToInstall
+Var WasRunning
+Var NextButton
+Var CancelButton
+
+Page custom QimuRunningPage QimuLeaveRunning
+!define MUI_PAGE_CUSTOMFUNCTION_PRE QimuSkipUpgradePages
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE QimuSkipUpgradePages
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE QimuCheckDirectory
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_TEXT "启动启幕"
+!define MUI_FINISHPAGE_RUN_FUNCTION QimuStartClient
+!define MUI_FINISHPAGE_RUN_NOTCHECKED
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW QimuFinishOptions
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-Var RestartClient
-
-; 只检查最终安装目录。OPEN_EXISTING 不截断文件，也不影响其他副本。
-; $R0 为目标文件，$R1 为 0 表示可写或文件不存在。
-Function QimuCheckDirectory
-  !insertmacro QimuValidateDirectory QimuClient QimuServer qimu-server.exe
-  Call QimuEnsureClosed
+Function .onInit
+  !insertmacro QimuChooseDirectory QimuClient "启幕"
 FunctionEnd
 
+; A locked file alone does not establish that Qimu is running.
+; Only the exact installed executable on this desktop can be asked to close.
+; Older clients have no safe-exit marker and must be exited manually.
+Function QimuFindClient
+  StrCpy $ClientWindow 0
+  StrCpy $ClientState 0
+  GetFullPathName $6 "$INSTDIR\qimu-client.exe"
+  StrCpy $0 0
+  StrCpy $7 4096
+  scan:
+    IntOp $7 $7 - 1
+    IntCmp $7 0 done
+    System::Call 'user32::FindWindowExW(p 0, p r0, p 0, p 0) p.r0'
+    StrCmp $0 0 done
+    System::Call 'user32::GetWindowThreadProcessId(p r0, *i .r1) i.r2'
+    StrCmp $2 0 scan
+    System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i r1) p.r3'
+    StrCmp $3 0 scan
+    System::Call 'kernel32::QueryFullProcessImageNameW(p r3, i 0, w .r4, *i ${NSIS_MAX_STRLEN}) i.r5'
+    System::Call 'kernel32::CloseHandle(p r3)'
+    StrCmp $5 0 scan
+    StrCmp $4 $6 0 scan
+    StrCpy $ClientState -1
+    System::Call 'user32::GetPropW(p r0, w "Qimu.SafeExit.v1") p.r5'
+    StrCmp $5 0 scan
+    StrCpy $ClientWindow $0
+    StrCpy $ClientState $5
+  done:
+FunctionEnd
+
+; OPEN_EXISTING, exclusive write access, no truncation.
 Function QimuCheckFile
   StrCpy $R1 0
   IfFileExists "$R0" 0 done
@@ -70,7 +120,155 @@ Function QimuCheckFile
   done:
 FunctionEnd
 
-Function QimuEnsureClosed
+Function QimuRunningPage
+  ; Only skip the directory page for an existing registered installation.
+  ReadRegStr $0 HKLM "Software\QimuClient" "InstallDir"
+  StrCmp $0 "" skip
+  StrCpy $R0 "$INSTDIR\qimu-client.exe"
+  Call QimuCheckFile
+  StrCmp $R1 0 skip
+  Call QimuFindClient
+  StrCmp $ClientState 0 skip
+  StrCpy $WasRunning 1
+  !insertmacro MUI_HEADER_TEXT "更新启幕" "安装前请保存正在编辑的内容。"
+  nsDialogs::Create 1018
+  Pop $0
+  StrCmp $0 error skip
+  GetDlgItem $NextButton $HWNDPARENT 1
+  GetDlgItem $CancelButton $HWNDPARENT 2
+  ShowWindow $NextButton ${SW_HIDE}
+  EnableWindow $NextButton 0
+  ${NSD_SetText} $CancelButton "稍后安装"
+  ${NSD_CreateLabel} 0 12u 100% 58u ""
+  Pop $PromptText
+  ${NSD_CreateButton} 0 78u 166u 20u ""
+  Pop $ActionButton
+  ${NSD_OnClick} $ActionButton QimuAction
+  Call QimuDescribe
+  ${NSD_SetFocus} $CancelButton
+  nsDialogs::Show
+  Return
+  skip:
+  Abort
+FunctionEnd
+
+Function QimuDescribe
+  StrCpy $PromptWindow $ClientWindow
+  StrCpy $PromptState $ClientState
+  EnableWindow $ActionButton 1
+  ${If} $ClientState == 2
+    ${NSD_SetText} $PromptText "启幕正在放映。更新会结束当前放映并关闭启幕，建议在放映结束后再安装。"
+    ${NSD_SetText} $ActionButton "结束放映并安装"
+    ${NSD_SetFocus} $CancelButton
+  ${ElseIf} $ClientState == 1
+    ${NSD_SetText} $PromptText "启幕正在运行。安装前需要关闭启幕。若有未保存的编辑，请在启幕中确认。更新后可选择重新启动启幕。"
+    ${NSD_SetText} $ActionButton "关闭启幕并安装"
+  ${Else}
+    ${If} $ClientState == 3
+      ${NSD_SetText} $PromptText "启幕正在处理任务。请等待任务完成，再重新检查。"
+    ${ElseIf} $ClientState == -1
+      ${NSD_SetText} $PromptText "当前版本不支持安全自动退出。请先保存修改，结束放映并手动退出启幕，再继续安装。"
+    ${Else}
+      ${NSD_SetText} $PromptText "暂时无法写入启幕程序文件。请检查文件占用和安装目录权限，再重新检查。"
+    ${EndIf}
+    ${NSD_SetText} $ActionButton "重新检查"
+  ${EndIf}
+FunctionEnd
+
+Function QimuAction
+  Pop $0
+  StrCpy $R0 "$INSTDIR\qimu-client.exe"
+  Call QimuCheckFile
+  StrCmp $R1 0 proceed
+  ; Never apply old consent to a different instance or newly started show.
+  Call QimuFindClient
+  StrCmp $ClientWindow $PromptWindow 0 changed
+  StrCmp $ClientState $PromptState 0 changed
+  StrCmp $ClientState 1 request
+  StrCmp $ClientState 2 request changed
+  request:
+    StrCpy $0 $ClientWindow
+    StrCpy $1 $ClientState
+    System::Call 'user32::SetPropW(p r0, w "Qimu.SetupRequest.v1", p r1) i.r2'
+    StrCmp $2 0 manual
+    System::Call 'user32::PostMessageW(p r0, i ${WM_CLOSE}, p 0, p 0) i.r2'
+    StrCmp $2 0 manual
+    EnableWindow $ActionButton 0
+    ${NSD_SetText} $PromptText "正在关闭启幕…$\r$\n如有保存提示，请切换到启幕处理。安装程序会等待，不会强制结束进程。"
+    StrCpy $WaitTicks 0
+    ${NSD_CreateTimer} QimuWait 250
+    Return
+  manual:
+    Call QimuClearRequest
+    ${NSD_SetText} $PromptText "暂时无法请求退出。请手动保存并关闭启幕，再重试。"
+    Return
+  changed:
+    Call QimuDescribe
+    Return
+  proceed:
+    Call QimuProceed
+FunctionEnd
+
+Function QimuClearRequest
+  StrCpy $0 $PromptWindow
+  StrCmp $0 0 done
+  System::Call 'user32::RemovePropW(p r0, w "Qimu.SetupRequest.v1")'
+  done:
+FunctionEnd
+
+Function QimuWait
+  StrCpy $R0 "$INSTDIR\qimu-client.exe"
+  Call QimuCheckFile
+  ${If} $R1 == 0
+    ${NSD_KillTimer} QimuWait
+    Call QimuProceed
+    Return
+  ${EndIf}
+  IntOp $WaitTicks $WaitTicks + 1
+  StrCpy $0 $PromptWindow
+  System::Call 'user32::GetPropW(p r0, w "Qimu.SetupRequest.v1") p.r1'
+  ${If} $1 == 0
+    System::Call 'user32::IsWindow(p r0) i.r2'
+    ${If} $2 != 0
+      ${NSD_KillTimer} QimuWait
+      Call QimuFindClient
+      Call QimuDescribe
+      ${NSD_SetText} $PromptText "启幕已取消退出或尚未保存。请回到启幕处理，然后重试，或选择稍后安装。"
+      Return
+    ${EndIf}
+  ${EndIf}
+  ${If} $WaitTicks == 60
+    ${NSD_SetText} $PromptText "仍在等待启幕退出。请检查启幕是否正在等待保存确认。若有多个窗口，请保存并关闭其他窗口。"
+  ${EndIf}
+  ${If} $WaitTicks >= 240
+    ${NSD_KillTimer} QimuWait
+    Call QimuClearRequest
+    Call QimuFindClient
+    Call QimuDescribe
+    ${NSD_SetText} $PromptText "等待已超过一分钟。请先手动保存并退出启幕，再重新检查。"
+  ${EndIf}
+FunctionEnd
+
+Function QimuProceed
+  StrCpy $ReadyToInstall 1
+  ${NSD_SetText} $CancelButton "取消"
+  EnableWindow $NextButton 1
+  ShowWindow $NextButton ${SW_SHOW}
+  SendMessage $HWNDPARENT ${WM_COMMAND} 1 0
+FunctionEnd
+
+Function QimuLeaveRunning
+  StrCmp $ReadyToInstall 1 +2
+  Abort
+FunctionEnd
+
+Function QimuSkipUpgradePages
+  StrCmp $ReadyToInstall 1 0 +2
+  Abort
+FunctionEnd
+
+Function QimuCheckDirectory
+  !insertmacro QimuValidateDirectory QimuClient QimuServer qimu-server.exe
   check:
   StrCpy $R0 "$INSTDIR\qimu.exe"
   Call QimuCheckFile
@@ -79,75 +277,45 @@ Function QimuEnsureClosed
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法写入 $R0。请等待命令行任务结束，检查文件权限后重试。" IDRETRY check
     Abort
   ${EndIf}
-
   StrCpy $R0 "$INSTDIR\qimu-client.exe"
   Call QimuCheckFile
-  ${If} $R1 == 0
-    Return
-  ${EndIf}
+  StrCmp $R1 0 done
   IfSilent blocked
-  MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION "启幕客户端可能正在运行。请先保存所有编辑。$\r$\n$\r$\n是否关闭启幕并继续安装？安装成功后将重新打开启幕。选择“否”可返回安装向导。" IDYES closeClient
-  Abort
-
-  closeClient:
-  ; 32 位 PowerShell 无法可靠读取 64 位客户端的进程路径。
-  StrCpy $R3 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-  IfFileExists "$R3" +2
-    StrCpy $R3 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
-  ; 通过环境变量传递路径，避免将目录名拼入 PowerShell 代码。
-  System::Call 'kernel32::SetEnvironmentVariableW(w "QIMU_SETUP_TARGET", w R0) i.R4'
-  ${If} $R4 == 0
-    Goto manual
+  Call QimuFindClient
+  ${If} $ClientState == 0
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法写入 $R0。请检查文件占用和安装目录权限后重试。" IDRETRY check
+  ${Else}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "启幕仍在运行。请先保存编辑并退出启幕，再重试。" IDRETRY check
   ${EndIf}
-  nsExec::Exec /TIMEOUT=20000 '"$R3" -NoProfile -NonInteractive -Command "$$sent = $$false; $$session = [Diagnostics.Process]::GetCurrentProcess().SessionId; foreach ($$p in (Get-Process -Name qimu-client -ErrorAction SilentlyContinue)) { if ($$p.SessionId -eq $$session -and $$p.Path -eq $$env:QIMU_SETUP_TARGET -and $$p.CloseMainWindow()) { $$sent = $$true } }; if ($$sent) { exit 0 }; exit 1"'
-  Pop $R4
-  System::Call 'kernel32::SetEnvironmentVariableW(w "QIMU_SETUP_TARGET", p 0)'
-  ${If} $R4 != "0"
-    Goto manual
-  ${EndIf}
-  StrCpy $RestartClient "$INSTDIR"
-  ; 关闭请求是异步的。等待窗口和后台任务退出，不强杀。
-  StrCpy $R5 60
-  waitExit:
-    Sleep 250
-    Call QimuCheckFile
-    ${If} $R1 == 0
-      Goto check
-    ${EndIf}
-    IntOp $R5 $R5 - 1
-    IntCmp $R5 0 manual waitExit waitExit
-
-  manual:
-  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请确认已保存编辑并退出启幕，检查文件权限后重试。取消将返回安装向导。" IDRETRY check
   Abort
   blocked:
   SetErrorLevel 1
   Abort
+  done:
 FunctionEnd
 
-Function .onInstSuccess
-  ; 仅恢复由本次升级请求关闭的客户端，通过桌面外壳按普通用户身份启动。
-  ${If} $RestartClient == $INSTDIR
-    Exec '"$WINDIR\explorer.exe" "$INSTDIR\qimu-client.exe"'
-  ${EndIf}
+Function QimuFinishOptions
+  StrCmp $WasRunning 1 0 +2
+  SendMessage $mui.FinishPage.Run ${BM_SETCHECK} ${BST_CHECKED} 0
 FunctionEnd
 
-Function .onInit
-  !insertmacro QimuChooseDirectory QimuClient "启幕"
+Function QimuStartClient
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\qimu-client.exe"'
 FunctionEnd
+
 
 Section "启幕" SEC_CLIENT
   SectionIn RO
   ; 静默安装跳过目录页。交互安装也在写入前复检。
   Call QimuCheckDirectory
   SetOutPath "$INSTDIR"
-  File "win/qimu-client.exe"
-  File "win/qimu.exe"
+  File "win\qimu-client.exe"
+  File "win\qimu.exe"
   ; X8: 清理旧捆绑包遗留的 deckcraft.exe —— 它会遮蔽用户另行安装的
   ; DeckCraft (客户端按 exe 同级优先解析), 本包早已不再捆绑它
   Delete "$INSTDIR\deckcraft.exe"
-  File "win/使用说明.txt"
-  File "win/qimu.ico"
+  File "win\使用说明.txt"
+  File "win\qimu.ico"
   ; Clear the installing account's old shortcuts before switching scope.
   Delete "$DESKTOP\启幕.lnk"
   Delete "$SMPROGRAMS\启幕\启幕.lnk"
