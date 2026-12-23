@@ -127,6 +127,14 @@ pub(crate) fn delete_index_rows_in_tx(
             tx.execute(&format!("DELETE FROM {table} WHERE {kind}='module_index' AND {id}=?1"),[index_id])?;
         }
     }
+    // The main-index seat memory dies with the index: the
+    // guard above just folded any live seat into
+    // index_folder_links, and a purge must not leave that
+    // row pointing at a vanished index (FK cascade is not
+    // guaranteed on every connection).
+    if tx.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='index_folder_links'")?.exists([])? {
+        tx.execute("DELETE FROM index_folder_links WHERE index_id=?1", [index_id])?;
+    }
     // A purged workspace relinquishes its tags. A live or binned
     // presentation still owns the exact same tag and commit.
     tx.execute(
