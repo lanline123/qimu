@@ -644,6 +644,7 @@ mod navigation_tests {
         ReleaseBrowser {
             show: "show".into(),
             title: "Demo".into(),
+            origin_zone: "library".into(),
             rows: vec![json!({"id":"show@release_1","release_id":"release_1"})],
             selected: None,
             search: String::new(),
