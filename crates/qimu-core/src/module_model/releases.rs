@@ -42,7 +42,6 @@ pub(super) fn add_tag(
     branch: &str,
     commit: &str,
     label: Option<&str>,
-    migrating: bool,
 ) -> rusqlite::Result<ReleaseTag> {
     let mut number = match label.and_then(SemVer::parse_lenient) {
         Some(n)
@@ -54,23 +53,29 @@ pub(super) fn add_tag(
         }
         _ => next_number(conn, index, branch)?,
     };
-    // Old labels were arbitrary strings (including both "v1" and "1.0").
-    // Preserve their spelling even when the numeric interpretation collides.
-    if migrating
-        && conn
-            .prepare(
-                "SELECT 1 FROM module_index_release_tags WHERE index_id=?1
+    // Labels are arbitrary strings (including both "v1" and
+    // "1.0"); a non-semver label still occupies a numeric
+    // slot (the next number at its birth). A later semver
+    // label naming that slot must not die on the numeric
+    // UNIQUE: preserve the spelling and bump the numeric
+    // slot past the collision, the migration path's
+    // fallback generalised to live tagging. Bumping from
+    // the named number (not jumping to max+1) keeps an old
+    // version's ordering old.
+    while conn
+        .prepare(
+            "SELECT 1 FROM module_index_release_tags WHERE index_id=?1
         AND branch=?2 AND major=?3 AND minor=?4 AND patch=?5",
-            )?
-            .exists(params![
-                index,
-                branch,
-                number.major,
-                number.minor,
-                number.patch
-            ])?
+        )?
+        .exists(params![
+            index,
+            branch,
+            number.major,
+            number.minor,
+            number.patch
+        ])?
     {
-        number = next_number(conn, index, branch)?;
+        number = number.bumped(Increment::Patch);
     }
     let tag = match label {
         Some(s) => s.to_owned(),
@@ -119,7 +124,6 @@ pub(super) fn migrate_tags(conn: &Connection) -> rusqlite::Result<()> {
             r.get_ref(1)?.as_str()?,
             r.get_ref(2)?.as_str()?,
             Some(r.get_ref(3)?.as_str()?),
-            true,
         )?;
         count += 1;
     }
@@ -178,7 +182,7 @@ impl Store {
         {
             return Err(format!("当前提交已有 Tag {existing}"));
         }
-        let tag = add_tag(&tx, index, &branch, &commit, label, false).map_err(|e| match e {
+        let tag = add_tag(&tx, index, &branch, &commit, label).map_err(|e| match e {
             rusqlite::Error::SqliteFailure(ref err, _) if err.extended_code == 2067 => {
                 "标签名或版本号已使用".to_string()
             }
@@ -210,10 +214,56 @@ impl Store {
         if label.is_empty() || label.chars().count() > 32 || label.chars().any(char::is_control) {
             return Err("标签须为 1 至 32 个字符，不能包含控制字符".into());
         }
-        let changed=self.conn.execute("UPDATE module_index_release_tags SET tag=?2 WHERE id=?1
-            AND NOT EXISTS(SELECT 1 FROM showroom_releases a JOIN showroom_releases b
-              ON a.showroom_id=b.showroom_id JOIN module_index_release_tags other ON other.id=b.release_id
-              WHERE a.release_id=?1 AND b.release_id<>?1 AND other.tag=?2)",params![id,label]).map_err(db)?;
+        let (index_id, branch): (Option<String>, String) = self.conn.query_row(
+            "SELECT index_id,branch FROM module_index_release_tags WHERE id=?1",
+            [id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().map_err(db)?.ok_or("标签不存在或名称已使用")?;
+        // A semver-shaped new name moves the numeric slot
+        // with it; a free-form name keeps the standing slot
+        // (ordering survives the rename). Either collision
+        // is a friendly refusal, never a raw UNIQUE error.
+        let number = SemVer::parse_lenient(label).filter(|n| {
+            n.major <= i64::MAX as u64 && n.minor <= i64::MAX as u64 && n.patch <= i64::MAX as u64
+        });
+        if let Some(index_id) = &index_id {
+            let name_taken: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM module_index_release_tags
+                 WHERE index_id=?1 AND branch=?2 AND tag=?3 AND id<>?4)",
+                params![index_id, branch, label, id], |r| r.get(0),
+            ).map_err(db)?;
+            if name_taken {
+                return Err("标签名已使用，请换一个标签".into());
+            }
+            if let Some(n) = number {
+                let number_taken: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM module_index_release_tags
+                     WHERE index_id=?1 AND branch=?2 AND major=?3 AND minor=?4 AND patch=?5 AND id<>?6)",
+                    params![index_id, branch, n.major, n.minor, n.patch, id], |r| r.get(0),
+                ).map_err(db)?;
+                if number_taken {
+                    return Err("版本号已使用，请换一个标签".into());
+                }
+            }
+        }
+        let changed = match number {
+            Some(n) => self.conn.execute(
+                "UPDATE module_index_release_tags SET tag=?2,major=?3,minor=?4,patch=?5 WHERE id=?1
+                AND NOT EXISTS(SELECT 1 FROM showroom_releases a JOIN showroom_releases b
+                  ON a.showroom_id=b.showroom_id JOIN module_index_release_tags other ON other.id=b.release_id
+                  WHERE a.release_id=?1 AND b.release_id<>?1 AND other.tag=?2)",
+                params![id, label, n.major, n.minor, n.patch]),
+            None => self.conn.execute(
+                "UPDATE module_index_release_tags SET tag=?2 WHERE id=?1
+                AND NOT EXISTS(SELECT 1 FROM showroom_releases a JOIN showroom_releases b
+                  ON a.showroom_id=b.showroom_id JOIN module_index_release_tags other ON other.id=b.release_id
+                  WHERE a.release_id=?1 AND b.release_id<>?1 AND other.tag=?2)",
+                params![id, label]),
+        }.map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(ref err, _) if err.extended_code == 2067 => {
+                "标签名或版本号已使用，请换一个标签".to_string()
+            }
+            _ => db(e),
+        })?;
         if changed == 0 {
             return Err("标签不存在或名称已使用".into());
         }
@@ -271,7 +321,7 @@ impl Store {
             .map_err(db)?;
         let release = match existing {
             Some(t) => t,
-            None => add_tag(&tx, index_id, branch, commit_id, None, false).map_err(db)?,
+            None => add_tag(&tx, index_id, branch, commit_id, None).map_err(db)?,
         };
         let prior: Option<String> = tx
             .query_row(

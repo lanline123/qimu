@@ -271,3 +271,45 @@ fn graph_carries_per_branch_tags_for_shared_commit() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn semver_tag_after_freeform_label_and_rename_collisions() {
+    let (root, mut s, index, first) = seed("release-tag-collision");
+    // A free-form label occupies the 1.0.0 numeric slot.
+    let free = s
+        .tag_index_commit(&index, Some("main"), None, Some("旧版"))
+        .unwrap();
+    assert_eq!((free.number.major, free.number.minor, free.number.patch), (1, 0, 0));
+    let entries = s.read_module_index_entries(&first).unwrap();
+    let next = s
+        .commit_module_index_entries(&index, "main", "tester", "第二版", &entries)
+        .unwrap();
+    // Naming that slot explicitly must not die on UNIQUE:
+    // spelling preserved, numeric slot bumped past it.
+    let named = s
+        .tag_index_commit(&index, None, Some(&next), Some("V1.0.0"))
+        .unwrap();
+    assert_eq!(named.tag, "V1.0.0");
+    assert_eq!((named.number.major, named.number.minor, named.number.patch), (1, 0, 1));
+    // Rename onto a taken numeric slot: friendly, not raw SQLite.
+    let err = s.rename_release_tag(&free.id, "V1.0.1").unwrap_err();
+    assert!(err.contains("版本号已使用"), "{err}");
+    assert!(!err.contains("UNIQUE"), "{err}");
+    // Rename to a free semver name syncs the numeric columns.
+    s.rename_release_tag(&free.id, "V3.0.0").unwrap();
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let history = s.showroom_release_history(&show).unwrap();
+    assert_eq!(history[0].tag, "V3.0.0");
+    assert_eq!(
+        (history[0].number.major, history[0].number.minor, history[0].number.patch),
+        (3, 0, 0)
+    );
+    // Rename onto a taken name: friendly too.
+    let err = s.rename_release_tag(&named.id, "V3.0.0").unwrap_err();
+    assert!(err.contains("已使用"), "{err}");
+    assert!(!err.contains("UNIQUE"), "{err}");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
