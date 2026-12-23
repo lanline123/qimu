@@ -956,6 +956,7 @@ async fn run_server() {
         .route("/v1/shares/inbox", get(list_inbox))
         .route("/v1/shares/resolve", post(resolve_share))
         .route("/v1/link-shares", post(create_link_share))
+        .route("/v1/link-shares/sync-source", post(sync_link_source))
         .route("/v1/link-shares/resolve", post(resolve_link_share))
         .route("/v1/link-shares/claim", post(claim_link_share))
         .route(

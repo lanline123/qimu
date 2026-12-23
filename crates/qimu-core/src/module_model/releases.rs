@@ -769,3 +769,46 @@ impl Store {
         Ok(next)
     }
 }
+
+impl Store {
+    fn local_share_stamp(&self,id:&str)->String{
+        let Some(item)=self.get_showroom(id).ok().flatten() else{return String::new()};
+        let facts=self.share_source_fingerprint("showroom",id);
+        crate::store::sha256_hex(format!("{:?}{}{}",item.canon_commit_id,item.title,facts).as_bytes())
+    }
+
+    pub fn track_show_link(&self,hash:&str,server:&str,owner:&str,id:&str,expires:i64)->Result<(),String>{
+        let (show,release)=id.split_once('@').map_or((id,None),|(s,r)|(s,Some(r)));
+        if owner.is_empty() || !self.conn.prepare("SELECT 1 FROM showroom_releases WHERE showroom_id=?1").map_err(db)?
+            .exists([show]).map_err(db)?{return Ok(())}
+        let stamp=self.local_share_stamp(id);
+        self.conn.execute("INSERT OR REPLACE INTO local_show_links(hash,server,owner,show_id,release_id,stamp,expires_ms)
+            VALUES(?1,?2,?3,?4,?5,?6,?7)",params![hash,server,owner,show,release,stamp,expires]).map_err(db)?;
+        Ok(())
+    }
+
+    pub fn pending_show_links(&self,server:&str,owner:&str)->Result<Vec<(String,String,String,bool)>,String>{
+        self.conn.execute("DELETE FROM local_show_links WHERE expires_ms>0 AND expires_ms<=?1",[crate::auth::now_ms()]).map_err(db)?;
+        let mut stmt=self.conn.prepare("SELECT hash,show_id||coalesce('@'||release_id,''),stamp,revoked FROM local_show_links
+            WHERE server=?1 AND owner=?2 ORDER BY revoked DESC").map_err(db)?;
+        let mut rows=stmt.query(params![server,owner]).map_err(db)?;
+        let mut updates=Vec::new();
+        let mut stamps=std::collections::HashMap::new();
+        while let Some(row)=rows.next().map_err(db)? {
+            let id:String=row.get(1).map_err(db)?;
+            let revoked:bool=row.get(3).map_err(db)?;
+            let stamp=if revoked{String::new()}else{
+                stamps.entry(id.clone()).or_insert_with(||self.local_share_stamp(&id)).clone()
+            };
+            if revoked || (!stamp.is_empty() && stamp!=row.get::<_,String>(2).map_err(db)?){
+                updates.push((row.get(0).map_err(db)?,id,stamp,revoked))
+            }
+        }
+        Ok(updates)
+    }
+    pub fn ack_show_link(&self,hash:&str,stamp:&str,gone:bool)->Result<(),String>{
+        if gone{self.conn.execute("DELETE FROM local_show_links WHERE hash=?1",[hash]).map_err(db)?;}
+        else{self.conn.execute("UPDATE local_show_links SET stamp=?2 WHERE hash=?1 AND revoked=0",params![hash,stamp]).map_err(db)?;}
+        Ok(())
+    }
+}

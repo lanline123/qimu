@@ -1203,6 +1203,18 @@ CREATE TABLE IF NOT EXISTS share_unlocks(share_id TEXT NOT NULL, user_id TEXT NO
 CREATE TABLE IF NOT EXISTS link_shares(token_hash TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'deck', note TEXT NOT NULL DEFAULT '', from_user TEXT NOT NULL, file_hash TEXT NOT NULL, file_name TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL DEFAULT 0, password_hash TEXT NOT NULL DEFAULT '', source_kind TEXT NOT NULL DEFAULT '', source_id TEXT NOT NULL DEFAULT '', source_fingerprint TEXT NOT NULL DEFAULT '', updated_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS link_share_claims(token_hash TEXT NOT NULL, user_id TEXT NOT NULL, claimed_ms INTEGER NOT NULL, PRIMARY KEY(token_hash, user_id));
 CREATE TABLE IF NOT EXISTS link_share_deliveries(token_hash TEXT NOT NULL, user_id TEXT NOT NULL, device_id TEXT NOT NULL DEFAULT '', delivered_hash TEXT NOT NULL DEFAULT '', delivered_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(token_hash, user_id, device_id));
+CREATE TABLE IF NOT EXISTS local_show_links (
+    hash TEXT PRIMARY KEY, server TEXT NOT NULL, owner TEXT NOT NULL, show_id TEXT NOT NULL,
+    release_id TEXT, stamp TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,expires_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS local_links_source ON local_show_links(show_id,release_id);
+CREATE TRIGGER IF NOT EXISTS queue_show_revocation BEFORE DELETE ON showroom BEGIN
+    UPDATE local_show_links SET revoked=1 WHERE show_id=OLD.id;
+    DELETE FROM link_shares WHERE source_kind='showroom' AND source_id=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS queue_release_revocation BEFORE DELETE ON showroom_releases BEGIN
+    UPDATE local_show_links SET revoked=1 WHERE show_id=OLD.showroom_id AND release_id=OLD.release_id;
+END;
 CREATE TRIGGER IF NOT EXISTS link_share_cleanup AFTER DELETE ON link_shares BEGIN
     DELETE FROM link_share_deliveries WHERE token_hash=OLD.token_hash;
     DELETE FROM link_share_claims WHERE token_hash=OLD.token_hash;

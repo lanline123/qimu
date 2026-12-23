@@ -1177,6 +1177,16 @@ pub(super) async fn exec_produce(
                         knocked = true;
                         match r {
                             Ok(response) => {
+                                if source_kind=="showroom" {
+                                    if let Some(local)=&snap.local {
+                                        let store=local.store.lock().unwrap();
+                                        let hash=qimu_core::store::sha256_hex(s(&response,"token").as_bytes());
+                                        if let Err(e)=store.track_show_link(&hash,&snap.server,&s(&response,"owner_id"),&source_id,
+                                            response["expires_ms"].as_i64().unwrap_or(0)){
+                                            report["upload_error"]=json!(e);
+                                        }
+                                    }
+                                }
                                 report["link"] = json!(s(&response, "link"));
                                 report["token"] = json!(s(&response, "token"));
                             }
@@ -2111,6 +2121,36 @@ async fn acquire_subject_unchecked(
         } => {
             let bytes = share_module_pages_bytes_w(snap, version_id, slots).await?;
             Ok((bytes, title.clone()))
+        }
+    }
+}
+
+pub(super) async fn sync_show_links(client:RemoteClient,snap:RouteSnap,user:String){
+    let Some(local)=snap.local.as_ref() else{return};
+    let pending={
+        let Ok(store)=local.store.try_lock() else{return};
+        let Ok(rows)=store.pending_show_links(&snap.server,&user) else{return};
+        rows
+    };
+    for (hash,id,stamp,revoke) in pending{
+        let mut body=json!({"hash":hash,"revoke":revoke});
+        if !revoke{
+            let source=local.clone();
+            let lang=snap.presentation_language(&id).to_owned();
+            let Ok(Some(Ok((bytes,_))))=tokio::task::spawn_blocking(move||
+                source.assemble_showroom_in_language(&id,true,&lang)).await else{continue};
+            if crate::transfer::should_transfer(bytes.len()){
+                let server=snap.server.clone();
+                let token=snap.token.clone();
+                let Ok(Ok(tid))=tokio::task::spawn_blocking(move||
+                    crate::transfer::upload_payload(&server,token.as_deref(),"share_upload","更新分享",&bytes)).await else{continue};
+                body["transfer_id"]=json!(tid);
+            }else{body["data_base64"]=json!(b64e(&bytes));}
+        }
+        let Ok(answer)=client.call(&snap.server,snap.token.as_deref(),"POST","/v1/link-shares/sync-source",Some(body)).await else{continue};
+        let gone=answer["gone"]==true;
+        if gone||answer["ok"]==true{
+            let _=local.store.lock().unwrap().ack_show_link(&hash,&stamp,gone);
         }
     }
 }

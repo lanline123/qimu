@@ -879,6 +879,8 @@ const MAX_QUEUED_WRITES_PER_LANE: usize = 32;
 /// touch UI state, they post through the channel and the drain
 /// acts on their behalf — the DirtySet rule, applied to TM).
 pub(super) struct RemoteHub {
+    link_sync_at: Option<Instant>,
+    link_sync: Option<tokio::task::JoinHandle<()>>,
     client: RemoteClient,
     /// Stored so a landed completion can wake the frame loop at
     /// once instead of waiting for the next poll tick.
@@ -909,6 +911,8 @@ impl RemoteHub {
     pub(super) fn new(egui_ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
         RemoteHub {
+            link_sync_at:None,
+            link_sync:None,
             client: RemoteClient::new(),
             egui_ctx,
             tx,
@@ -1606,6 +1610,17 @@ impl App {
     /// is still deferred, which also wants the next frame
     /// promptly).
     pub(super) fn drain_remote_events(&mut self) -> bool {
+        if self.remote.link_sync_at.is_none_or(|t| t.elapsed()>=Duration::from_secs(8))
+            && self.remote.link_sync.as_ref().is_none_or(|j|j.is_finished())
+            && self.local.is_some() && self.org_online() && self.named_session_active()
+        {
+            self.remote.link_sync_at=Some(Instant::now());
+            let user=self.user.as_ref().map(|u|s(u,"id")).unwrap_or_default();
+            if !user.is_empty(){
+                self.remote.link_sync=Some(runtime_handle().spawn(crate::produce::sync_show_links(
+                    self.remote.client.clone(),self.route_snap(),user)));
+            }
+        }
         let t0 = Instant::now();
         let mut consumed = 0usize;
         // Fill-ins deferred by an earlier frame are the

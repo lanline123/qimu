@@ -2617,6 +2617,7 @@ pub(crate) async fn create_link_share(
     let _ = store.sweep_expired_link_shares();
     Ok(Json(json!({
         "link": format!("qimu://s/{token}"),
+        "owner_id": user.id,
         "token": token,
         "expires_ms": expires_ms,
         "has_password": !password_hash.is_empty(),
@@ -2762,6 +2763,38 @@ pub(crate) fn link_delivered_of(
 /// token is the credential; any named org member holding
 /// it may resolve. Nothing is recorded — possession is
 /// the whole grant, and claiming is the download itself.
+pub(crate) async fn sync_link_source(
+    State(st): State<St>, headers: HeaderMap, Json(req): Json<Value>,
+) -> Api<Value> {
+    let user=auth(&st,&headers)?;
+    let hash=req["hash"].as_str().ok_or_else(||bad("缺少分享标识"))?;
+    let revoke=req["revoke"]==true;
+    let package=if revoke {None} else {
+        let bytes=match req["transfer_id"].as_str(){
+            Some(id)=>read_completed_transfer(&st,&user.id,id).map_err(bad)?,
+            None=>b64d(req["data_base64"].as_str().unwrap_or_default())?,
+        };
+        if bytes.is_empty()||bytes.len()>LINK_SHARE_MAX_BYTES{return Err(bad("分享包大小异常"))}
+        let package=qimu_core::pptx::Package::load(&bytes).map_err(|e|bad(e.to_string()))?;
+        if !qimu_core::pptx::structural_errors(&package).is_empty(){return Err(bad("分享包结构异常"))}
+        Some(bytes)
+    };
+    let store=st.store.lock().unwrap();
+    let Some(link)=store.get_link_share(hash).map_err(bad)? else{return Ok(Json(json!({"gone":true})))};
+    if link["from_user"]!=user.id{return Err(forbidden())}
+    let expiry=link["expires_ms"].as_i64().unwrap_or(0);
+    if let Some(bytes)=package.filter(|_|expiry<=0||expiry>qimu_core::auth::now_ms()){
+        if link["kind"]!="deck"||!link["source_kind"].as_str().unwrap_or_default().is_empty(){return Err(forbidden())}
+        let file=store.put_pptx(&bytes).map_err(bad)?;
+        store.update_link_share_package(hash,&file,bytes.len() as i64,&file).map_err(bad)?;
+        return Ok(Json(json!({"ok":true})))
+    }
+    store.delete_link_share(hash).map_err(bad)?;
+    drop(store);
+    revoke_source_transfers(&st,"link_share",hash,None);
+    Ok(Json(json!({"gone":true})))
+}
+
 pub(crate) async fn resolve_link_share(
     State(st): State<St>,
     headers: HeaderMap,
