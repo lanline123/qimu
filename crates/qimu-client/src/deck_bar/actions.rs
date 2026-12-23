@@ -125,9 +125,11 @@ impl App {
         // frame before anything renders (see
         // export_batch_step).
         self.export_batch_step();
-        // Icon pitch (user 2026-12-23): the 更多 toggle is gone,
-        // so the surviving icons breathe at a 10px gap.
-        ui.spacing_mut().item_spacing.x = 10.0;
+        // Icon pitch (user ruling 2026-12-23): the full set
+        // stands again, so the in-group gap tightens to 4px
+        // (the top bar runs 3px); group breaks come from
+        // tool_vsep's own side margins.
+        ui.spacing_mut().item_spacing.x = 4.0;
         // Snapshot of the open deck, cloned out of the frame: the
         // handlers below need &mut self. The deck frame is
         // the thumbnails page (user ruling 2026-11-30: the
@@ -965,9 +967,13 @@ impl App {
         {
             self.deckbar_back();
         }
-        // No 更多 toggle (user ruling 2026-12-23): the bar
-        // stays in its compact form — enabled actions and
-        // the active view only, in their original order.
+        // Full set, no 更多 toggle (user ruling 2026-12-23):
+        // every button stands, unavailable ones greyed like
+        // the top toolbar, in functional groups split by
+        // tool_vsep — back | five views | export + edit-save
+        // | selection/clipboard | info/land/share |
+        // external-open (reading order is the reverse of
+        // the add order in this right-to-left bar).
         let tools = DeckTools;
         tool_vsep(ui);
         // The five views' canonical seats (line WC): the
@@ -1318,6 +1324,7 @@ impl App {
                 self.open_view(ui, ViewKind::Normal, target);
             }
         }
+        tool_vsep(ui);
         // 导出 PDF / 导出 PPTX (user ruling 2026-12-02):
         // three contexts, in priority order — the page's own
         // context outranks the standing deck snapshot, so a
@@ -1490,7 +1497,13 @@ impl App {
                     }
                 }
             }
+        } else {
+            // Not editing: the save pair still stands,
+            // greyed (full-set ruling 2026-12-23).
+            tools.placeholder(ui, ChromeIcon::BlockSave, "覆盖保存");
+            tools.placeholder(ui, ChromeIcon::Publish, "另存为新版本…");
         }
+        tool_vsep(ui);
         // The selection / PPT-clipboard group (2026-11-25
         // consolidation ruling) once held the bar's entries
         // for the two pastes, copy, cut, the two combines
@@ -1922,6 +1935,7 @@ impl App {
         // immediately right of the page-number chip (user
         // ruling 2026-11-30; see page_footer, which reads
         // the same wall_multi / entry_targets sets).
+        tool_vsep(ui);
         // sdInfo — the deck's metadata panel (T5 ruling
         // 2026-11-24: defined, not deleted). Its slot sits in
         // the first group beside sdCache: the prototype's
@@ -2062,6 +2076,7 @@ impl App {
             }
         }
 
+        tool_vsep(ui);
         // External-open group (user ruling 2026-11-30) —
         // added last in this right-to-left layout, so it
         // reads as the bar's leftmost group, in reading
@@ -2840,9 +2855,11 @@ impl App {
 }
 
 
-/// Compact bar (user ruling 2026-12-23, 更多 toggle removed):
-/// enabled actions and the active view in their original order;
-/// unavailable actions and their placeholders stay hidden.
+/// Full-set bar (user ruling 2026-12-23): every button
+/// stands in its original order and group; unavailable
+/// actions grey through the same ChromeIcons.tool seat
+/// the top toolbar uses (bar_button_style disabled grey
+/// plus hover name in both states).
 struct DeckTools;
 
 impl DeckTools {
@@ -2855,13 +2872,14 @@ impl DeckTools {
         selected: bool,
         editor: bool,
     ) -> Option<egui::Response> {
-        (enabled || selected)
-            .then(|| ChromeIcons.tool(ui, icon, label, enabled, selected, editor))
+        Some(ChromeIcons.tool(ui, icon, label, enabled, selected, editor))
     }
 
-    fn placeholder(&self, _ui: &mut egui::Ui, _icon: ChromeIcon, _label: &str) {
-        // Unavailable-action placeholders retired with the
-        // 更多 toggle; the seat stays so call sites keep
-        // naming the action they stand for.
+    fn placeholder(&self, ui: &mut egui::Ui, icon: ChromeIcon, label: &str) {
+        // A seat with no live action on this face stands
+        // as the shared disabled tool button — same grey,
+        // same hover name as the top toolbar's greyed
+        // slots, never a bespoke glyph paint.
+        let _ = ChromeIcons.tool(ui, icon, label, false, false, true);
     }
 }
