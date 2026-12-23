@@ -111,10 +111,32 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          # Keep the existing release cache. Staging uses a separate target directory.
-          shared-key: ${{ inputs.signed_release && 'qimu-build-vendor' || 'qimu-build-staging' }}
+          shared-key: qimu-build-vendor
           cache-all-crates: true
           cache-on-failure: true
+
+      # rust-cache prunes in-tree path crates before saving. Register this
+      # cache last so its post-job save runs before that cleanup. Never
+      # restore across vendor revisions: pinned mtimes can move backwards.
+      - name: Identify Windows dependency build
+        if: ${{ !inputs.signed_release }}
+        id: vendor
+        run: |
+          vendor_tree=$(git rev-parse HEAD:vendor)
+          compiler=$(rustc -Vv | sha256sum | cut -c1-16)
+          echo "id=$vendor_tree-$compiler" >> "$GITHUB_OUTPUT"
+      - name: Cache Windows vendor libraries
+        if: ${{ !inputs.signed_release }}
+        uses: actions/cache@v4
+        with:
+          key: qimu-win-libs-v1-${{ runner.arch }}-${{ steps.vendor.outputs.id }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          path: |
+            target/**/release/.fingerprint/*craft-*
+            target/**/release/.fingerprint/krilla-*
+            target/**/release/build/*craft-*
+            target/**/release/build/krilla-*
+            target/**/release/deps/*craft_*
+            target/**/release/deps/*krilla-*
 
       - name: Generate installer icon (brand logo)
         shell: pwsh
@@ -146,7 +168,7 @@ jobs:
       - name: Install Authenticode tooling
         if: inputs.signed_release
         run: sudo apt-get update && sudo apt-get install -y osslsigncode
-      - name: Build ${{ inputs.signed_release && 'signed release' || 'unsigned staging' }} installer and checksum
+      - name: Build ${{ inputs.signed_release && 'signed release' || 'unsigned test' }} installer and checksum
         env:
           GH_TOKEN: ${{ github.token }}
           QIMU_SIGN_REQUIRED: ${{ inputs.signed_release && '1' || '0' }}

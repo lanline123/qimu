@@ -79,23 +79,21 @@ sign() {
         mv "$work/signed.exe" "$1"
     fi
 }
-profile=release
 installer_args=()
 if [[ $role == client && ${QIMU_RELEASE_GATE:-required} == dev &&
       ${QIMU_SIGN_REQUIRED:-1} == 0 && ! -f "$work/signing.pfx" ]]; then
-    profile=staging
     installer_args+=(-DQIMU_FAST_INSTALLER)
 fi
-echo "Building $role with Cargo profile $profile"
+echo "Building $role with Cargo profile release"
 SECONDS=0
-cargo build "${locked_args[@]}" --profile "$profile" --target "$target" "${packages[@]}"
+cargo build "${locked_args[@]}" --release --target "$target" "${packages[@]}"
 echo "Cargo build took ${SECONDS}s"
 mkdir -p packaging/win
 if [[ $role == client ]]; then
     cp packaging/使用说明.txt packaging/win/
 fi
 for f in "${files[@]}"; do
-    cp "target/$target/$profile/$f" packaging/win/
+    cp "target/$target/release/$f" packaging/win/
     sign "packaging/win/$f"
 done
 cp packaging/qimu.ico packaging/win/

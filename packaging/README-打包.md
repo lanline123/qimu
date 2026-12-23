@@ -5,7 +5,7 @@
 | 客户端 | `bash tools/release.sh client` | `启幕-Setup.exe` | `qimu-client.exe`、`qimu.exe` |
 | 服务端 | `bash tools/release.sh server` | `启幕服务端-Setup.exe` | `qimu-server.exe`，内置页面渲染 |
 
-在 GitHub Actions 的 `build-windows` 中，默认勾选 `signed_release`，执行发布检查并使用 `release`、LZMA 和签名。日常测试时取消勾选，工作流会跳过发布检查和签名，使用 `staging` 和 zlib 生成同名安装包及校验文件。测试包可能更大，仅供内部试用。两种模式单独缓存，首次运行测试版需要建立缓存。
+在 GitHub Actions 的 `build-windows` 中，默认勾选 `signed_release`，执行发布检查并使用 LZMA 和签名。日常测试时取消勾选，工作流会跳过发布检查和签名，使用 zlib 生成同名安装包及校验文件。测试包可能更大，仅供内部试用。两种模式都使用 `release` 编译。测试版另行缓存仓库内的第三方库，首次运行或更新子模块后需要重新建立该缓存。
 
 在 Linux 构建机上从仓库根目录执行。两个流程分别对应 `build-windows.yml`和 `build-server-windows.yml`。脚本读取工作区版本，向 NSIS 传入版本和构建号，输出安装包与同名 `.sha256`。生产包需保留发布检查和签名步骤。
 
