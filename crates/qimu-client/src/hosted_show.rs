@@ -38,7 +38,7 @@
 //!    `restore_host_ui` (qimu's existing startup functions).
 
 mod stage;
-pub(crate) use stage::NEUTRAL as SHOW_MATTE;
+pub(crate) use stage::FALLBACK as SHOW_MATTE;
 
 use base64::Engine as _;
 use deckcraft_engine::Session;

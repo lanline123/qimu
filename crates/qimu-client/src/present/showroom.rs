@@ -976,7 +976,7 @@ impl App {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                 let painter = ui.painter();
                 // Thumbnail fallback has no slide theme. Keep the same
-                // neutral surround as a picture background in the guest.
+                // black surround the guest used before background mattes.
                 let stage_bg = if p.blackout { egui::Color32::BLACK } else { crate::hosted_show::SHOW_MATTE };
                 painter.rect_filled(rect, 0.0, stage_bg);
                 let top_h = if p.speaker { 40.0 } else { 0.0 };

@@ -5,7 +5,10 @@ use super::SlideApp;
 use deckcraft_model::{resolve, Fill, Presentation};
 use egui::{Color32, Rect, Shape};
 
-pub(crate) const NEUTRAL: Color32 = Color32::from_rgb(42, 49, 61);
+/// Matte used when the page edge colour cannot be established.
+/// This is the pre-2026-12-23 behaviour: the guest's own black
+/// backplate showed through the aspect-mismatch bars.
+pub(crate) const FALLBACK: Color32 = Color32::BLACK;
 
 #[derive(Default)]
 pub(super) struct AudienceStage {
@@ -40,7 +43,7 @@ impl AudienceStage {
                     })
                 });
                 if !input && (ratio - size.width / size.height).abs() < 0.005 {
-                    let color = slide_background(&active.doc, index).unwrap_or(NEUTRAL);
+                    let color = slide_background(&active.doc, index).unwrap_or(FALLBACK);
                     let texture =
                         ui.ctx()
                             .load_texture("show-start", image, egui::TextureOptions::LINEAR);
@@ -89,7 +92,7 @@ impl AudienceStage {
         let color = match self.background {
             Some((last, color)) if last == index => color,
             _ => {
-                let color = slide_background(&active.doc, index).unwrap_or(NEUTRAL);
+                let color = slide_background(&active.doc, index).unwrap_or(FALLBACK);
                 self.background = Some((index, color));
                 color
             }
@@ -136,15 +139,33 @@ fn slide_background(doc: &Presentation, index: usize) -> Option<Color32> {
     let slide = doc.slides.get(index)?;
     let ctx = resolve::Ctx::for_slide(doc, slide)?;
     let (fill, placeholder) = resolve::background(&ctx, Some(slide));
-    let color = match &fill {
-        Fill::None => return Some(Color32::WHITE),
-        Fill::Solid { color } => color,
-        Fill::Gradient(gradient) => &gradient.stops.first()?.color,
-        _ => return None,
+    // Only an explicit solid fill is evidence for the colour at the
+    // page edge. `Fill::None` merely means no background was set, and
+    // a gradient/picture/pattern has no single edge colour: decks
+    // routinely leave the background unset or white and paint a
+    // full-bleed template over it, so guessing white there turned
+    // the aspect-mismatch bars into conspicuous white bands
+    // (user report 2026-12-23). Undetected edges keep the previous
+    // black matte.
+    let Fill::Solid { color } = &fill else {
+        return None;
     };
     let c = ctx.color(color, placeholder);
     // DeckCraft composites translucent background fills over white.
-    Some(Color32::WHITE.lerp_to_gamma(Color32::from_rgb(c.r, c.g, c.b), f32::from(c.a) / 255.0))
+    let matte =
+        Color32::WHITE.lerp_to_gamma(Color32::from_rgb(c.r, c.g, c.b), f32::from(c.a) / 255.0);
+    matte_color(matte)
+}
+
+/// A white or near-white solid background is not evidence that the
+/// visible page edge is white either: master backgrounds commonly
+/// resolve to theme white underneath full-bleed artwork. Tinting the
+/// bars white is exactly the reported defect, so near-white also
+/// falls back to the previous black matte. Clearly coloured or dark
+/// solid backgrounds still get a seamless matte.
+fn matte_color(color: Color32) -> Option<Color32> {
+    let [r, g, b, _] = color.to_array();
+    (r.min(g).min(b) < 232).then_some(color)
 }
 
 #[cfg(test)]
@@ -163,5 +184,16 @@ mod tests {
         assert_eq!(classic.left(), 360.0);
         assert_eq!(classic.center(), picture.center());
         assert!(fitted(laptop, f32::NAN, 540.0).is_none());
+    }
+
+    #[test]
+    fn white_backgrounds_keep_the_black_matte() {
+        // Regression (2026-12-23): white/near-white backgrounds made
+        // the top/bottom bars white against full-bleed artwork.
+        assert_eq!(matte_color(Color32::WHITE), None);
+        assert_eq!(matte_color(Color32::from_rgb(245, 246, 248)), None);
+        let navy = Color32::from_rgb(18, 38, 84);
+        assert_eq!(matte_color(navy), Some(navy));
+        assert_eq!(FALLBACK, Color32::BLACK);
     }
 }
