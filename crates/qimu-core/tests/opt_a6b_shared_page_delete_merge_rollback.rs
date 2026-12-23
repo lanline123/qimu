@@ -432,7 +432,7 @@ fn opt_a6b_deleting_one_reference_compacts_only_that_group_and_rollback_does_not
 // ---------------------------------------------------------------------
 
 #[test]
-fn opt_a6b_refused_batch_delete_of_the_last_formals_changes_nothing() {
+fn opt_a6b_batch_delete_of_the_last_formals_empties_the_module() {
     let root = temp_root("a6b-refused");
     let mut store = Store::open(&root).unwrap();
     let module = store.create_module_record("模块甲", "").unwrap();
@@ -446,24 +446,30 @@ fn opt_a6b_refused_batch_delete_of_the_last_formals_changes_nothing() {
     let v2_before = group_shape(&store, &v2, "zh");
     let entity_before = entity_state(&root, &shared.id);
 
-    // Deleting both would leave the module with zero
-    // active formal versions: refused as one transaction.
-    let err = store
+    // 65ee4981: deleting both formals is allowed and
+    // leaves an empty module — both versions bin in one
+    // transaction, and neither group nor the shared page
+    // entity is touched by the move.
+    store
         .delete_module_versions(&[v1.clone(), v2.clone()])
-        .unwrap_err();
-    assert!(err.contains("last formal"), "err: {err}");
-
-    // Nothing moved: neither version is binned, both
-    // groups and the shared entity are byte-identical.
-    assert_eq!(store.list_module_versions(&module.id).unwrap().len(), 2);
-    assert!(store.list_trashed_module_versions(&module.id).unwrap().is_empty());
+        .unwrap();
+    assert!(store.list_module_versions(&module.id).unwrap().is_empty());
+    assert_eq!(store.list_trashed_module_versions(&module.id).unwrap().len(), 2);
     assert_eq!(group_shape(&store, &v1, "zh"), v1_before);
     assert_eq!(group_shape(&store, &v2, "zh"), v2_before);
     assert_eq!(entity_state(&root, &shared.id), entity_before);
     assert_eq!(reference_rows(&root, &shared.id), 2);
 
-    // A duplicate ID in the batch is likewise refused
-    // whole, before anything is binned.
+    // Restoring both restocks the module byte-identically.
+    store.restore_module_version(&v1).unwrap();
+    store.restore_module_version(&v2).unwrap();
+    assert_eq!(store.list_module_versions(&module.id).unwrap().len(), 2);
+    assert!(store.list_trashed_module_versions(&module.id).unwrap().is_empty());
+    assert_eq!(group_shape(&store, &v1, "zh"), v1_before);
+    assert_eq!(group_shape(&store, &v2, "zh"), v2_before);
+
+    // A duplicate ID in the batch is still refused whole,
+    // before anything is binned.
     assert!(store.delete_module_versions(&[v1.clone(), v1.clone()]).is_err());
     assert!(store.list_trashed_module_versions(&module.id).unwrap().is_empty());
     assert_eq!(group_shape(&store, &v1, "zh"), v1_before);

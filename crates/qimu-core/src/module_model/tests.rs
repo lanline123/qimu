@@ -6,7 +6,7 @@
 
 
     #[test]
-    fn deleting_versions_never_removes_the_last_active_formal_version() {
+    fn deleting_the_last_formal_version_leaves_an_empty_module_that_restores() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute(
@@ -20,8 +20,17 @@
             []
         ).unwrap();
 
-        assert!(delete_version(&mut conn,"formal-a").is_err());
-        assert!(get_version(&conn,"formal-a").unwrap().is_some());
+        // 65ee4981: an empty module is allowed. The only
+        // formal version bins like any other; the module
+        // itself stays, presenting nothing, until restored.
+        delete_version(&mut conn,"formal-a").unwrap();
+        assert!(get_version(&conn,"formal-a").unwrap().unwrap().trashed_ms.is_some());
+        assert!(get_module(&conn,"m").unwrap().is_some(), "the empty module remains");
+        assert!(latest_active_formal_version(&conn,"m").unwrap().is_none());
+        assert!(list_versions(&conn,"m").unwrap().iter().all(|v| v.id!="formal-a"));
+        restore_version(&mut conn,"formal-a").unwrap();
+        assert!(get_version(&conn,"formal-a").unwrap().unwrap().trashed_ms.is_none());
+        assert_eq!(latest_active_formal_version(&conn,"m").unwrap().unwrap().id,"formal-a");
 
         delete_version(&mut conn,"draft-a").unwrap();
         // Deletion is a move into the recycle bin: the row survives,
@@ -157,7 +166,7 @@
     }
 
     #[test]
-    fn batch_delete_is_atomic_and_preserves_a_formal_version() {
+    fn batch_delete_of_every_version_leaves_an_empty_module_atomically() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute(
@@ -172,16 +181,29 @@
             []
         ).unwrap();
 
-        let invalid = vec!["batch-f1".to_string(),"batch-f2".to_string(),"batch-d1".to_string()];
-        assert!(delete_versions(&mut conn, &invalid).is_err());
-        assert!(get_version(&conn,"batch-f1").unwrap().is_some());
-        assert!(get_version(&conn,"batch-f2").unwrap().is_some());
-        assert!(get_version(&conn,"batch-d1").unwrap().is_some());
+        // 65ee4981: batch-deleting every version, both
+        // formals included, is one atomic move into the bin
+        // and leaves an empty module behind.
+        let all = vec!["batch-f1".to_string(),"batch-f2".to_string(),"batch-d1".to_string()];
+        delete_versions(&mut conn, &all).unwrap();
+        for id in ["batch-f1","batch-f2","batch-d1"] {
+            assert!(get_version(&conn,id).unwrap().unwrap().trashed_ms.is_some(), "{id} binned");
+        }
+        assert!(get_module(&conn,"batch-m").unwrap().is_some());
+        assert!(latest_active_formal_version(&conn,"batch-m").unwrap().is_none());
+        assert!(list_versions(&conn,"batch-m").unwrap().is_empty());
+        assert_eq!(list_trashed_versions(&conn,"batch-m").unwrap().len(), 3);
 
-        let valid = vec!["batch-f1".to_string(),"batch-d1".to_string()];
-        delete_versions(&mut conn, &valid).unwrap();
-        assert!(get_version(&conn,"batch-f1").unwrap().unwrap().trashed_ms.is_some());
-        assert!(get_version(&conn,"batch-d1").unwrap().unwrap().trashed_ms.is_some());
+        // Restore brings the stock back version by version.
+        restore_version(&mut conn,"batch-f1").unwrap();
+        restore_version(&mut conn,"batch-f2").unwrap();
+        assert_eq!(latest_active_formal_version(&conn,"batch-m").unwrap().unwrap().id,"batch-f2");
+
+        // Atomicity still holds for a malformed batch: a
+        // duplicate ID refuses whole and bins nothing.
+        let duplicate = vec!["batch-f1".to_string(),"batch-f1".to_string()];
+        assert!(delete_versions(&mut conn, &duplicate).is_err());
+        assert!(get_version(&conn,"batch-f1").unwrap().unwrap().trashed_ms.is_none());
         assert!(get_version(&conn,"batch-f2").unwrap().unwrap().trashed_ms.is_none());
     }
 
@@ -690,12 +712,15 @@
     }
 
     #[test]
-    fn delete_index_refuses_while_referenced_on_every_surface() {
-        // User ruling 2026-12-20: the reference guard is
-        // kept whole — showroom, product material, folder
-        // main-index seat, share and link-share records
-        // each refuse the delete, and a showroom row in
-        // the recycle bin still anchors (named as such).
+    fn delete_index_is_independent_except_for_a_legacy_showroom_anchor() {
+        // 65ee4981: the index recycles independently of
+        // product materials, shares, link shares and the
+        // folder main-index seat — those references stand
+        // while it is binned, the seat is remembered and
+        // restored, and purge clears exactly this index's
+        // share rows. Only a legacy direct showroom anchor
+        // still refuses, and a showroom row in the recycle
+        // bin still anchors (named as such).
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute_batch(
@@ -718,23 +743,44 @@
         conn.execute("INSERT INTO trash_items VALUES('t1','showroom','s1')", []).unwrap();
         assert!(refuse(&mut conn).contains("回收站"), "trashed anchor is named");
         conn.execute_batch("DELETE FROM trash_items; DELETE FROM showroom;").unwrap();
+        // Every other surface referencing it at once, plus
+        // another index's share rows that must never be
+        // touched by this index's purge.
         conn.execute("INSERT INTO product_materials VALUES('p1','module_index',?1)", params![index.id]).unwrap();
-        assert!(refuse(&mut conn).contains("产品材料"));
-        conn.execute("DELETE FROM product_materials", []).unwrap();
         conn.execute("INSERT INTO folders VALUES('f1',?1)", params![index.id]).unwrap();
-        assert!(refuse(&mut conn).contains("主索引"));
-        conn.execute("DELETE FROM folders", []).unwrap();
         conn.execute("INSERT INTO shares VALUES('sh1','module_index',?1)", params![index.id]).unwrap();
-        assert!(refuse(&mut conn).contains("分享"));
-        conn.execute("DELETE FROM shares", []).unwrap();
+        conn.execute("INSERT INTO shares VALUES('sh2','module_index','other-index')", []).unwrap();
         conn.execute("INSERT INTO link_shares VALUES('lh1','module_index',?1)", params![index.id]).unwrap();
-        assert!(refuse(&mut conn).contains("分享链接"));
-        conn.execute("DELETE FROM link_shares", []).unwrap();
-        // Every anchor gone: the delete goes through, into
-        // the bin (not physical destruction).
+        conn.execute("INSERT INTO link_shares VALUES('lh2','module_index','other-index')", []).unwrap();
         delete_index(&mut conn, &index.id).unwrap();
         assert!(get_index(&conn, &index.id).unwrap().is_none());
         assert_eq!(list_trashed_indexes(&conn).unwrap().len(), 1);
+        // While binned: references stand, the main-index
+        // seat is vacated but remembered.
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM product_materials"), 1);
+        assert_eq!(count("SELECT count(*) FROM shares"), 2);
+        assert_eq!(count("SELECT count(*) FROM link_shares"), 2);
+        assert_eq!(count("SELECT count(*) FROM folders WHERE main_index_id IS NULL"), 1);
+        assert_eq!(count("SELECT count(*) FROM index_folder_links"), 1);
+        // Restore returns the seat and drops the memory.
+        restore_index(&conn, &index.id).unwrap();
+        assert!(get_index(&conn, &index.id).unwrap().is_some());
+        assert_eq!(count("SELECT count(*) FROM folders WHERE main_index_id IS NOT NULL"), 1);
+        assert_eq!(count("SELECT count(*) FROM index_folder_links"), 0);
+        // Purge clears exactly this index's share and
+        // link-share rows; the other index's rows and the
+        // product material (now an empty placeholder) stand,
+        // and no seat memory is left behind.
+        delete_index(&mut conn, &index.id).unwrap();
+        purge_index(&mut conn, &index.id).unwrap();
+        assert_eq!(count("SELECT count(*) FROM shares WHERE id='sh1'"), 0);
+        assert_eq!(count("SELECT count(*) FROM shares WHERE id='sh2'"), 1);
+        assert_eq!(count("SELECT count(*) FROM link_shares WHERE token_hash='lh1'"), 0);
+        assert_eq!(count("SELECT count(*) FROM link_shares WHERE token_hash='lh2'"), 1);
+        assert_eq!(count("SELECT count(*) FROM product_materials"), 1);
+        assert_eq!(count("SELECT count(*) FROM folders WHERE main_index_id IS NULL"), 1);
+        assert_eq!(count("SELECT count(*) FROM index_folder_links"), 0);
     }
 
     #[test]
@@ -2582,17 +2628,24 @@
     }
 
     #[test]
-    fn trashing_the_last_active_formal_version_is_rejected() {
+    fn trashing_the_last_active_formal_version_empties_the_module() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
         insert_formal_version(&conn,"m","only-formal","1.0.0", 1, 0);
         let draft = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
 
-        // The bin does not count as active stock: the module's only
-        // active formal version cannot be deleted at all.
-        assert!(delete_version(&mut conn,"only-formal").is_err());
-        assert!(get_version(&conn,"only-formal").unwrap().unwrap().trashed_ms.is_none());
+        // 65ee4981: the only active formal version bins
+        // like any other, leaving an empty module whose
+        // draft still stands; restoring it restocks the
+        // module under its original number.
+        delete_version(&mut conn,"only-formal").unwrap();
+        assert!(get_version(&conn,"only-formal").unwrap().unwrap().trashed_ms.is_some());
+        assert!(latest_active_formal_version(&conn,"m").unwrap().is_none());
+        assert!(list_versions(&conn,"m").unwrap().iter().any(|v| v.id==draft.id));
+        restore_version(&mut conn,"only-formal").unwrap();
+        assert_eq!(get_version(&conn,"only-formal").unwrap().unwrap().number.as_deref(), Some("1.0.0"));
+        delete_version(&mut conn,"only-formal").unwrap();
 
         // Drafts are not protected by the formal-version invariant.
         delete_version(&mut conn, &draft.id).unwrap();
@@ -2742,15 +2795,17 @@
         // A module already in the bin cannot be trashed again.
         assert!(delete_module(&mut conn,"m").is_err());
 
-        // The fixed head entry pointing at f1 converted to
-        // follow-latest in the same transaction; resolution now
-        // finds no active formal version in the module, so the
-        // unified chain leaves the entry on its stored identity
-        // with nothing live behind it, while the other module's
-        // entry resolves untouched.
+        // 65ee4981: a whole-module move preserves the
+        // original policy — the fixed head entry stays
+        // locked on f1 as a placeholder, resolution finds
+        // no active formal version behind it and leaves the
+        // entry on its stored identity, while the other
+        // module's entry resolves untouched. Restoring the
+        // module therefore restores the lock with it.
         let head = get_index_branch_head(&conn, &index_id,"main").unwrap().unwrap();
         let head_entries = read_index_entries(&conn, &head).unwrap();
-        assert_eq!(head_entries[0].policy_json,r#"{"mode":"latest"}"#);
+        assert_eq!(head_entries[0].policy_json,r#"{"mode":"locked"}"#);
+        assert_eq!(head_entries[0].version_id,"f1");
         let resolved = read_index_entries_resolved(&conn, &head).unwrap();
         assert_eq!(resolved[0].version_id,"f1");
         assert!(get_resolved_version(&conn,"f1").unwrap().is_none());
@@ -2769,6 +2824,10 @@
         assert!(get_version(&conn,"f1").unwrap().unwrap().trashed_ms.is_none());
         assert_eq!(get_version(&conn,"f1").unwrap().unwrap().number.as_deref(), Some("1.0.0"));
         assert!(get_version(&conn,"f2").unwrap().unwrap().trashed_ms.is_some());
+        // The preserved lock resolves to f1 again.
+        let head = get_index_branch_head(&conn, &index_id,"main").unwrap().unwrap();
+        assert_eq!(read_index_entries(&conn, &head).unwrap()[0].policy_json,r#"{"mode":"locked"}"#);
+        assert_eq!(read_index_entries_resolved(&conn, &head).unwrap()[0].version_id,"f1");
         // A module that is not in the bin cannot be restored.
         assert!(restore_module(&mut conn,"m").is_err());
     }
@@ -2997,15 +3056,18 @@
         assert_eq!(read_index_entries(&conn, &first).unwrap()[0].version_id,"f1");
         assert_eq!(read_index_entries_resolved(&conn, &first).unwrap()[0].version_id,"f2");
 
-        // Restoring f1 does not pull the converted live head back:
-        // the entry stays follow-latest with its stored version ID
-        // intact, and resolution keeps landing on the latest formal.
+        // 65ee4981: restoring f1 restores the lock that
+        // trashing converted — the live head returns to the
+        // locked policy on its stored version ID, and
+        // resolution lands on f1 again, not the latest.
         restore_version(&mut conn,"f1").unwrap();
         let head = get_index_branch_head(&conn, &index_id,"main").unwrap().unwrap();
         let head_entry = read_index_entries(&conn, &head).unwrap()[0].clone();
         assert_eq!(head_entry.version_id,"f1");
-        assert_eq!(head_entry.policy_json,r#"{"mode":"latest"}"#);
-        assert_eq!(read_index_entries_resolved(&conn, &head).unwrap()[0].version_id,"f2");
+        assert_eq!(head_entry.policy_json,r#"{"mode":"locked"}"#);
+        assert_eq!(read_index_entries_resolved(&conn, &head).unwrap()[0].version_id,"f1");
+        // The stored history commit was never rewritten.
+        assert_eq!(read_index_entries(&conn, &first).unwrap()[0].policy_json,r#"{"mode":"locked"}"#);
     }
 
     #[test]

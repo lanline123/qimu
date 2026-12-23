@@ -111,12 +111,11 @@ fn trash_batch_undo_redo_round_trip() {
 
 /// Retire batch 5: canonical contents ride the folder
 /// delete. Lift re-homes a module and a module index to the
-/// parent (and the undo takes them back); Trash refuses
-/// whole while an index sits in the subtree (indexes have
-/// no bin, so a "移到回收站" delete must never physically
-/// destroy one — lift or move the index out first), and
-/// once the index is out, Trash bins the module and the
-/// undo restores and re-files it.
+/// parent (and the undo takes them back); Trash bins
+/// the module and the index independently into their own
+/// bins (65ee4981), the undo restores and re-files both,
+/// redo bins both again, and with the index moved out
+/// Trash bins only the module.
 #[test]
 fn folder_delete_canonical_contents_lift_trash_and_undo() {
     let root = temp_root("canon");
@@ -160,10 +159,8 @@ fn folder_delete_canonical_contents_lift_trash_and_undo() {
         mid.id
     );
 
-    // Trash with the index still inside refuses whole:
-    // the index has no bin, so the trash delete stops
-    // before writing anything — folder, module and index
-    // all stand exactly as they were.
+    // Trash with the index still inside bins module and
+    // index independently; the snapshot records both.
     let snap = store
         .snapshot_folder_delete(&mid.id, FolderDeleteMode::Trash)
         .unwrap();
@@ -171,18 +168,27 @@ fn folder_delete_canonical_contents_lift_trash_and_undo() {
         .contents
         .iter()
         .any(|c| c.kind == "module" && c.object_id == module.id && !c.had_trash_row));
-    // The snapshot records only what a completed Trash
-    // delete can take: the module. The index (and any
-    // showroom item anchored on it) is never recorded —
-    // the delete refuses whole while it sits inside.
     assert!(snap
         .contents
         .iter()
-        .all(|c| c.kind != "module_index" && c.kind != "showroom"));
-    let err = store
+        .any(|c| c.kind == "module_index" && c.object_id == index.id && !c.had_trash_row));
+    store
         .delete_folder(&mid.id, FolderDeleteMode::Trash, "tester")
-        .unwrap_err();
-    assert!(err.contains("索引"), "trash refusal names the index: {err}");
+        .unwrap();
+    assert!(!folder_names(&store).contains(&"M".to_string()));
+    assert!(store
+        .list_module_records()
+        .unwrap()
+        .iter()
+        .all(|m| m.id != module.id));
+    assert!(store.get_module_index(&index.id).unwrap().is_none());
+    assert!(store
+        .list_trashed_module_indexes()
+        .unwrap()
+        .iter()
+        .any(|t| t.id == index.id));
+    // Undo restores the folder and both contents, re-filed.
+    store.restore_folder_delete(&snap).unwrap();
     assert!(folder_names(&store).contains(&"M".to_string()));
     assert_eq!(
         store.get_module_record(&module.id).unwrap().unwrap().folder_id,
@@ -192,9 +198,24 @@ fn folder_delete_canonical_contents_lift_trash_and_undo() {
         store.get_module_index(&index.id).unwrap().unwrap().folder_id,
         mid.id
     );
+    assert!(store.list_trashed_module_indexes().unwrap().is_empty());
+    // Redo bins both again; undo of the redo restores both.
+    let snap = store.redo_folder_delete(&snap, "tester").unwrap();
+    assert!(!folder_names(&store).contains(&"M".to_string()));
+    assert!(store.get_module_index(&index.id).unwrap().is_none());
+    assert!(store
+        .list_module_records()
+        .unwrap()
+        .iter()
+        .all(|m| m.id != module.id));
+    store.restore_folder_delete(&snap).unwrap();
+    assert_eq!(
+        store.get_module_index(&index.id).unwrap().unwrap().folder_id,
+        mid.id
+    );
 
-    // Move the index out to the parent (the refusal's own
-    // instruction), and Trash now bins the module; the
+    // Move the index out to the parent, and Trash now
+    // bins only the module; the
     // undo restores the folder and re-files the module,
     // while the index stays where it was moved.
     store
