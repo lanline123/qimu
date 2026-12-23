@@ -260,10 +260,26 @@ fn stretch_shape(shape: &mut Shape, frame: Rect, full: Rect) {
                 t.pos = map_pos(frame, full, t.pos);
             }
         }
+        Shape::Band(band) => {
+            let points: Vec<Pos2> = band
+                .points
+                .iter()
+                .flat_map(|p| [egui::pos2(p.x, p.y.min), egui::pos2(p.x, p.y.max)])
+                .collect();
+            if points_rect(&points).is_some_and(|r| contained(frame, r)) {
+                for p in &mut band.points {
+                    let min = map_pos(frame, full, egui::pos2(p.x, p.y.min));
+                    let max = map_pos(frame, full, egui::pos2(p.x, p.y.max));
+                    p.x = min.x;
+                    p.y.min = min.y;
+                    p.y.max = max.y;
+                }
+            }
+        }
         Shape::Mesh(mesh) => {
             let points: Vec<Pos2> = mesh.vertices.iter().map(|v| v.pos).collect();
             if points_rect(&points).is_some_and(|r| contained(frame, r)) {
-                for v in &mut mesh.vertices {
+                for v in &mut std::sync::Arc::make_mut(mesh).vertices {
                     v.pos = map_pos(frame, full, v.pos);
                 }
             }
