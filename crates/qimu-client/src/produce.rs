@@ -1177,7 +1177,7 @@ pub(super) async fn exec_produce(
                         knocked = true;
                         match r {
                             Ok(response) => {
-                                if source_kind=="showroom" {
+                                if source_kind=="showroom" && response["server_follow"]!=true {
                                     if let Some(local)=&snap.local {
                                         let store=local.store.lock().unwrap();
                                         let hash=qimu_core::store::sha256_hex(s(&response,"token").as_bytes());

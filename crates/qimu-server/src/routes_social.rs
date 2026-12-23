@@ -2620,6 +2620,10 @@ pub(crate) async fn create_link_share(
     Ok(Json(json!({
         "link": format!("qimu://s/{token}"),
         "owner_id": user.id,
+        // A recorded follow source means the server refresh
+        // sweep owns this package; the client must not also
+        // track it for local sync (92165bde audit).
+        "server_follow": !source_kind.is_empty(),
         "token": token,
         "expires_ms": expires_ms,
         "has_password": !password_hash.is_empty(),
@@ -2786,7 +2790,16 @@ pub(crate) async fn sync_link_source(
     if link["from_user"]!=user.id{return Err(forbidden())}
     let expiry=link["expires_ms"].as_i64().unwrap_or(0);
     if let Some(bytes)=package.filter(|_|expiry<=0||expiry>qimu_core::auth::now_ms()){
-        if link["kind"]!="deck"||!link["source_kind"].as_str().unwrap_or_default().is_empty(){return Err(forbidden())}
+        // Server-follow links refresh through the sweep, not
+        // the client: answer gone so a client that tracked
+        // one (created before server_follow was reported)
+        // drops its tracking row instead of re-uploading
+        // into a forbidden every sync tick. The link itself
+        // stands; only a revoke deletes it.
+        if !link["source_kind"].as_str().unwrap_or_default().is_empty(){
+            return Ok(Json(json!({"gone":true})));
+        }
+        if link["kind"]!="deck"{return Err(forbidden())}
         let file=store.put_pptx(&bytes).map_err(bad)?;
         store.update_link_share_package(hash,&file,bytes.len() as i64,&file).map_err(bad)?;
         return Ok(Json(json!({"ok":true})))
