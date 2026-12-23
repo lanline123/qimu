@@ -225,6 +225,8 @@ pub(super) fn chip_with_sense(
 #[derive(Clone)]
 pub(super) struct CardTags {
     pub version: String,
+    /// 在用 version number wears the accent fill (#31 echo).
+    pub version_accent: bool,
     pub empty: bool,
     /// 草稿: the version the card presents is a draft (on
     /// the #30 wall: the cover stands on the draft cover,
@@ -267,6 +269,7 @@ impl Default for CardTags {
     fn default() -> Self {
         CardTags {
             version: String::new(),
+            version_accent: false,
             empty: false,
             draft: false,
             language: String::new(),
@@ -316,11 +319,18 @@ pub(super) fn version_chip(ui: &mut egui::Ui, label: &str, clickable: bool) -> b
 
 impl CardTags {
     pub(super) fn for_showroom(row: &Value, requested: &str) -> Self {
-        let entries = row["canon_entries"].as_array().map(Vec::as_slice).unwrap_or_default();
-        Self::for_entries(entries, requested)
+        // No canon_entries field = facts not carried (org row):
+        // not evidence of an empty page set.
+        match row["canon_entries"].as_array() {
+            Some(entries) => Self::for_entries(entries, requested),
+            None => Self::default(),
+        }
     }
 
     pub(super) fn for_entries(entries: &[Value], requested: &str) -> Self {
+        if entries.is_empty() {
+            return Self { empty: true, ..Self::default() };
+        }
         Self::from_fallbacks(fallback_languages(entries, requested))
     }
 
@@ -337,7 +347,11 @@ impl CardTags {
         let neutral = palette_color(CHIP_GRAY_FG);
         let warning = palette_color(CHIP_ORANGE_FG);
         if !self.version.trim().is_empty() {
-            draw(self.version.clone(), neutral, CHIP_GRAY_BG);
+            if self.version_accent {
+                draw(self.version.clone(), egui::Color32::WHITE, ACCENT);
+            } else {
+                draw(self.version.clone(), neutral, CHIP_GRAY_BG);
+            }
         }
         if self.draft && self.show_draft {
             draw(tr("草稿").into(), warning, CHIP_ORANGE_BG);
@@ -353,13 +367,13 @@ impl CardTags {
         if self.lang_pages.is_empty() && !self.language.is_empty() && !self.empty {
             draw(lang_display_name(&self.language), neutral, CHIP_GRAY_BG);
         }
+        if let Some(n) = self.pages.filter(|n| self.show_pages && *n > 0) {
+            draw(page_label(n), neutral, CHIP_GRAY_BG);
+        }
         if self.empty {
             draw(tr("暂无页面").into(), neutral, CHIP_GRAY_BG);
         } else if self.missing {
             draw(tr("缺译").into(), warning, CHIP_ORANGE_BG);
-        }
-        if let Some(n) = self.pages.filter(|n| self.show_pages && *n > 0) {
-            draw(page_label(n), neutral, CHIP_GRAY_BG);
         }
     }
 }
@@ -977,7 +991,7 @@ impl App {
             cover_rect
         });
         let rect = resp.response.rect;
-        if !selected && !draft && !cut && card.variant == CardVariant::Normal
+        if !selected && !draft && !cut && matches!(card.variant, CardVariant::Normal | CardVariant::Mine)
             && card.scope.is_none() && ui.rect_contains_pointer(rect)
         {
             ui.painter().rect_stroke(rect, CARD_RADIUS as f32,

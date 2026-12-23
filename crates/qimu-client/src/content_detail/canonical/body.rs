@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn version_card_tags(version: &CanonicalVersion, requested: &str) -> CardTags {
+fn version_card_tags(version: &CanonicalVersion, requested: &str, in_use: bool) -> CardTags {
     let mut groups: Vec<_> = version.languages.iter().map(|group| {
         let code = card_lang_code(&group.language);
         let count = version.page_counts.iter().find(|(lang, _)| card_lang_code(lang) == code)
@@ -10,13 +10,28 @@ fn version_card_tags(version: &CanonicalVersion, requested: &str) -> CardTags {
         (code, count)
     }).collect();
     groups.sort_by(|a,b| a.0.cmp(&b.0));
+    // Groups stored under alias spellings (zh / 中文） normalize to
+    // one identity: merge, or the card repeats the language chip.
+    let mut merged: Vec<(String, Option<i64>)> = Vec::new();
+    for (code, count) in groups {
+        match merged.iter_mut().find(|(c, _)| *c == code) {
+            Some((_, total)) => *total = match (*total, count) {
+                (Some(a), Some(b)) => Some(a + b),
+                (Some(a), None) => Some(a),
+                (None, other) => other,
+            },
+            None => merged.push((code, count)),
+        }
+    }
+    let groups = merged;
     let want = card_lang_code(requested);
     // Unknown counts during loading are not evidence of an empty translation.
-    let empty = !groups.is_empty() && groups.iter().all(|(_, n)| *n == Some(0));
+    let empty = groups.is_empty() || groups.iter().all(|(_, n)| *n == Some(0));
     let missing = !empty && !want.is_empty() && !groups.is_empty()
         && !groups.iter().any(|(code,n)| code == &want && *n != Some(0));
     CardTags {
         version: if version.is_formal() { version.label() } else { String::new() },
+        version_accent: in_use && version.is_formal(),
         draft: !version.is_formal(),
         lang_pages: groups,
         show_pages: false,
@@ -1275,7 +1290,7 @@ impl App {
                 // presents. The tag row in the card body
                 // carries them; the per-language overview
                 // text line gives way to it.
-                let version_tags = version_card_tags(&cu.versions[idx], &presented_lang);
+                let version_tags = version_card_tags(&cu.versions[idx], &presented_lang, is_in_use);
                 // This version's place in the §4.5
                 // clipboard selection (mark order is
                 // payload order, §7.1): the card face
@@ -2107,7 +2122,7 @@ impl App {
                         .versions
                         .iter()
                         .find(|v| v.id == drag.id)
-                        .map(|version| version_card_tags(version, &presented_lang))
+                        .map(|version| version_card_tags(version, &presented_lang, in_use_id.as_deref() == Some(version.id.as_str())))
                         .unwrap_or_default();
                     let face = drag_float_face(
                         drag.seat.title.clone(),
@@ -2884,15 +2899,15 @@ fn empty_language_group_is_not_a_translation() {
         language: language.into(), page_group_id: language.into(),
     }).collect();
     version.page_counts = vec![("zh".into(), 2), ("en".into(), 0)];
-    let tags = version_card_tags(&version, "英文");
+    let tags = version_card_tags(&version, "英文", true);
     assert!(tags.missing);
     let mut labels = Vec::new();
     tags.visit(|text, _, _| labels.push(text));
     assert_eq!(labels, ["v1.0.0".to_owned(), lang_display_name("zh"), tr("缺译").to_owned()]);
-    assert!(!version_card_tags(&version, "中文").missing);
+    assert!(!version_card_tags(&version, "中文", false).missing);
     version.page_counts[0].1 = 0;
-    let empty = version_card_tags(&version, "en");
+    let empty = version_card_tags(&version, "en", false);
     assert!(empty.empty && !empty.missing);
     version.page_counts.clear();
-    assert!(!version_card_tags(&version, "en").missing);
+    assert!(!version_card_tags(&version, "en", false).missing);
 }
