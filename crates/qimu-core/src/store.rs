@@ -1177,6 +1177,16 @@ pub struct InstallCarry<'a> {
     pub device_id: &'a str,
 }
 
+// share_cleanup (AFTER DELETE ON shares) sweeps the
+// share's claim/dismissal/unlock rows by exact share id,
+// so every road that deletes a share — the fixed-release
+// revocation trigger in this batch, trash_purge's whole-show
+// delete, index purge, manual withdraw — leaves no
+// orphans in the three side tables. It sits after the
+// shares/share_* CREATE TABLEs in this batch (and the
+// showroom_releases already exists: module_model::install
+// runs before SCHEMA), and IF NOT EXISTS backfills it
+// into stored libraries on open.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS departments(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT);
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, dept_id TEXT, role TEXT NOT NULL DEFAULT 'member', disabled INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0);
@@ -1218,6 +1228,11 @@ END;
 CREATE TRIGGER IF NOT EXISTS revoke_fixed_release_links BEFORE DELETE ON showroom_releases BEGIN
     DELETE FROM link_shares WHERE source_kind='showroom' AND source_id=(OLD.showroom_id || '@' || OLD.release_id);
     DELETE FROM shares WHERE item_kind='showroom' AND item_id=(OLD.showroom_id || '@' || OLD.release_id);
+END;
+CREATE TRIGGER IF NOT EXISTS share_cleanup AFTER DELETE ON shares BEGIN
+    DELETE FROM share_claims WHERE share_id=OLD.id;
+    DELETE FROM share_dismissals WHERE share_id=OLD.id;
+    DELETE FROM share_unlocks WHERE share_id=OLD.id;
 END;
 CREATE TRIGGER IF NOT EXISTS link_share_cleanup AFTER DELETE ON link_shares BEGIN
     DELETE FROM link_share_deliveries WHERE token_hash=OLD.token_hash;
