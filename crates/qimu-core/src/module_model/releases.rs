@@ -64,7 +64,7 @@ pub(super) fn add_tag(
     // version's ordering old.
     while conn
         .prepare(
-            "SELECT 1 FROM module_index_release_tags WHERE index_id=?1
+            "SELECT 1 FROM release_numbers WHERE index_id=?1
         AND branch=?2 AND major=?3 AND minor=?4 AND patch=?5",
         )?
         .exists(params![
@@ -218,55 +218,16 @@ impl Store {
         if label.is_empty() || label.chars().count() > 32 || label.chars().any(char::is_control) {
             return Err("标签须为 1 至 32 个字符，不能包含控制字符".into());
         }
-        let (index_id, branch): (Option<String>, String) = self.conn.query_row(
-            "SELECT index_id,branch FROM module_index_release_tags WHERE id=?1",
-            [id], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional().map_err(db)?.ok_or("标签不存在或名称已使用")?;
-        // A semver-shaped new name moves the numeric slot
-        // with it; a free-form name keeps the standing slot
-        // (ordering survives the rename). Either collision
-        // is a friendly refusal, never a raw UNIQUE error.
-        let number = SemVer::parse_lenient(label).filter(|n| {
-            n.major <= i64::MAX as u64 && n.minor <= i64::MAX as u64 && n.patch <= i64::MAX as u64
-        });
-        if let Some(index_id) = &index_id {
-            let name_taken: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM module_index_release_tags
-                 WHERE index_id=?1 AND branch=?2 AND tag=?3 AND id<>?4)",
-                params![index_id, branch, label, id], |r| r.get(0),
-            ).map_err(db)?;
-            if name_taken {
-                return Err("标签名已使用，请换一个标签".into());
-            }
-            if let Some(n) = number {
-                let number_taken: bool = self.conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM module_index_release_tags
-                     WHERE index_id=?1 AND branch=?2 AND major=?3 AND minor=?4 AND patch=?5 AND id<>?6)",
-                    params![index_id, branch, n.major, n.minor, n.patch, id], |r| r.get(0),
-                ).map_err(db)?;
-                if number_taken {
-                    return Err("版本号已使用，请换一个标签".into());
-                }
-            }
-        }
-        let changed = match number {
-            Some(n) => self.conn.execute(
-                "UPDATE module_index_release_tags SET tag=?2,major=?3,minor=?4,patch=?5 WHERE id=?1
-                AND NOT EXISTS(SELECT 1 FROM showroom_releases a JOIN showroom_releases b
-                  ON a.showroom_id=b.showroom_id JOIN module_index_release_tags other ON other.id=b.release_id
-                  WHERE a.release_id=?1 AND b.release_id<>?1 AND other.tag=?2)",
-                params![id, label, n.major, n.minor, n.patch]),
-            None => self.conn.execute(
-                "UPDATE module_index_release_tags SET tag=?2 WHERE id=?1
-                AND NOT EXISTS(SELECT 1 FROM showroom_releases a JOIN showroom_releases b
-                  ON a.showroom_id=b.showroom_id JOIN module_index_release_tags other ON other.id=b.release_id
-                  WHERE a.release_id=?1 AND b.release_id<>?1 AND other.tag=?2)",
-                params![id, label]),
-        }.map_err(|e| match e {
-            rusqlite::Error::SqliteFailure(ref err, _) if err.extended_code == 2067 => {
-                "标签名或版本号已使用，请换一个标签".to_string()
-            }
-            _ => db(e),
+        // A label is presentation text; the numeric identity is immutable.
+        let changed = self.conn.execute(
+            "UPDATE module_index_release_tags SET tag=?2 WHERE id=?1
+             AND NOT EXISTS(SELECT 1 FROM showroom_releases a JOIN showroom_releases b
+                ON a.showroom_id=b.showroom_id JOIN module_index_release_tags other ON other.id=b.release_id
+                WHERE a.release_id=?1 AND b.release_id<>?1 AND other.tag=?2)",
+            params![id,label],
+        ).map_err(|e|match e {
+            rusqlite::Error::SqliteFailure(ref err,_) if err.extended_code==2067 => "标签名已使用".into(),
+            _ => db(e)
         })?;
         if changed == 0 {
             return Err("标签不存在或名称已使用".into());
