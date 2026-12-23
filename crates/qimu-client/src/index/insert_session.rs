@@ -87,6 +87,10 @@ impl App {
     /// position, so a paste can still land there).
     pub(crate) fn insert_pick_cancel(&mut self) {
         if let Some(session) = self.insert_pick.take() {
+            if session.index_id.starts_with("release_"){
+                self.navigate_to(Page::Showroom);
+                return
+            }
             if let Some(seed) = &session.replace {
                 // The replacement's cancel writes nothing
                 // and returns to the entry's #20.1.1 face
@@ -119,6 +123,18 @@ impl App {
     /// replaced away (or a sibling's slot) is not
     /// offered. Opening runs the standing
     /// mutual-exclusion cleanup.
+    pub(crate) fn release_replace_open(&mut self,release:String,commit:String,position:usize,module_id:String) {
+        self.build_index=None;
+        self.change_version=None;
+        self.insert_pick=Some(InsertPickSession {
+            index_id:release,anchor:None,replace:Some(CanonicalReplaceSeed{
+                entry_id:position.to_string(),branch:commit,module_id,
+            }), pick_anchor:None,taken_modules:Vec::new(),picks:Vec::new(),
+            drill_module:None,sort_draft:None,sort_drag:None,
+        });
+        self.navigate_to(Page::Content);
+    }
+
     pub(crate) fn replace_pick_open(&mut self, entry_id: String) {
         let Some(index_id) = self.index.canonical_selected_id.clone() else {
             return;
@@ -234,6 +250,11 @@ impl App {
         }
         // The landing index and branch are the session's
         // own, however the user wandered mid-session.
+        let release=session.index_id.starts_with("release_");
+        let (stored,pos,taken)=if release {
+            let Some(pos)=seed.entry_id.parse::<usize>().ok() else{return};
+            (Vec::new(),pos,Vec::new())
+        }else{
         self.index.canonical_selected_id = Some(session.index_id.clone());
         self.index.canonical_branch = seed.branch.clone();
         let (stored, _) = self.canonical_head_entries(&session.index_id);
@@ -249,6 +270,8 @@ impl App {
             .filter(|e| canonical_entry_id(e) != seed.entry_id)
             .map(canonical_stored_entry_slot)
             .collect();
+            (stored,pos,taken)
+        };
         let mut claimed: Vec<(String, String)> = Vec::new();
         let mut landed: Vec<Value> = Vec::new();
         let mut skipped = 0usize;
@@ -302,6 +325,27 @@ impl App {
         if landed.is_empty() {
             self.msg = "没有可替换的内容（所选版本槽已存在或暂无正式版）".to_string();
             return;
+        }
+        if release {
+            let result=(||->Result<String,String>{
+                let local=self.local.as_ref().ok_or("本地库未打开")?;
+                let rows:Vec<qimu_core::module_model::ModuleIndexEntry>=serde_json::from_value(Value::Array(landed)).map_err(|e|e.to_string())?;
+                let store=local.store.lock().unwrap();
+                store.repair_release_entry(&session.index_id,&seed.branch,pos,&rows)
+            })();
+            match result {
+                Ok(next)=>{
+                    self.insert_pick=None;
+                    if let SrFrame::Deck(d)=self.showroom.stack.top_mut(){
+                        d.item["canon_commit_id"]=json!(next);
+                        d.item["refresh_release"]=json!(true);
+                    }
+                    self.refresh_local();
+                    self.navigate_to(Page::Showroom);
+                }
+                Err(e)=>self.msg=e
+            }
+            return
         }
         let inserted = landed.len();
         let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();

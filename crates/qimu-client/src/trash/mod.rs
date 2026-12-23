@@ -1755,6 +1755,8 @@ impl App {
         };
         let row = confirm.rows[0].clone();
         let label = row.version_label();
+        let option_id=egui::Id::new(("restore-locks",&row.version_id));
+        let mut restore_locks=ui.data(|d|d.get_temp::<bool>(option_id)).unwrap_or(true);
         let many = confirm.rows.len() > 1;
         let outcome = if confirm.purge && many {
             let title = tr("批量彻底删除").to_string();
@@ -1814,11 +1816,20 @@ impl App {
                     ),
                 )
             };
-            crate::modal_kit::confirm(
+            let available=self.local.as_ref().is_some_and(|local|{
+                let store=local.store.lock().unwrap();
+                confirm.rows.iter().any(|row|store.version_lock_count(&row.version_id).unwrap_or(0)>0)
+            });
+            let result=crate::modal_kit::confirm_with_option(
                 ui.ctx(),
                 egui::Id::new("canon_trash_confirm"),
                 crate::modal_kit::ConfirmSpec::new(&title, &body, tr("恢复")),
-            )
+                available.then_some((&mut restore_locks,"同时恢复未手动调整的原有锁定关系")),
+            );
+            ui.data_mut(|d|if matches!(result,crate::modal_kit::ConfirmOutcome::Pending){
+                d.insert_temp(option_id,restore_locks);
+            }else{d.remove::<bool>(option_id);});
+            result
         };
         match outcome {
             crate::modal_kit::ConfirmOutcome::Pending => {
@@ -1842,7 +1853,7 @@ impl App {
                     let n = confirm.rows.len();
                     let mut failed = Vec::new();
                     for row in &confirm.rows {
-                        if !self.trash_canon_restore(row) {
+                        if !self.trash_canon_restore(row,restore_locks) {
                             failed.push(self.msg.clone());
                         }
                     }

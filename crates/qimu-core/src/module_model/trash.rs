@@ -86,6 +86,10 @@ pub(crate) fn convert_fixed_head_entries_to_latest(
         )?;
         for (position, module_id, version_id, language, policy_json, entry_json) in rows {
             let new_policy = if converts(&version_id, &policy_json) {
+                if message.contains("version_trashed") {
+                    tx.execute("INSERT OR REPLACE INTO version_relock VALUES(?1,'branch',?2,?3,?4,?5,?6)",
+                        params![version_id,index_id,branch,commit_id,position,policy_json])?;
+                }
                 "{\"mode\":\"latest\"}".to_string()
             } else { policy_json };
             tx.execute(
@@ -140,15 +144,6 @@ pub fn delete_versions(conn: &mut Connection, version_ids: &[String]) -> rusqlit
         versions.push(version);
     }
     let module_id = module_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let deleting_formal = versions.iter().filter(|v| v.kind == VersionKind::Formal).count() as i64;
-    if deleting_formal>0 {
-        let active_formal = active_formal_count(&tx, &module_id)?;
-        if active_formal-deleting_formal<1 {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "cannot delete the last formal version of a module".into()
-            ));
-        }
-    }
     let trashed_ms = crate::auth::now_ms();
     for version in &versions {
         tx.execute(
@@ -158,6 +153,14 @@ pub fn delete_versions(conn: &mut Connection, version_ids: &[String]) -> rusqlit
     }
     let from = versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
     convert_fixed_head_entries_to_latest_on_trash(&tx, &from)?;
+    convert_release_locks(&tx, &from)?;
+    if tx.prepare("SELECT 1 FROM sqlite_master WHERE name='product_materials'")?.exists([])? {
+        for id in &from {
+            tx.execute("INSERT OR REPLACE INTO product_version_fallback(material_id,module_id,version_id)
+                SELECT id,?1,?2 FROM product_materials WHERE ref_kind='module_version' AND ref_id=?2",
+                params![module_id,id])?;
+        }
+    }
     // A trashed pinned version ends the pin in the same
     // transaction (line YC pin purity).
     refresh_in_use_pin_tx(&tx, &module_id)?;
@@ -207,6 +210,7 @@ pub fn list_trashed_versions(conn: &Connection, module_id: &str) -> rusqlite::Re
 pub fn restore_version(conn: &mut Connection, version_id: &str) -> rusqlite::Result<VersionRestoreOutcome> {
     let tx = conn.transaction()?;
     let outcome = restore_version_in_tx(&tx, version_id)?;
+    restore_locks(&tx,version_id,true)?;
     tx.commit()?;
     Ok(outcome)
 }
@@ -814,7 +818,7 @@ pub(crate) fn delete_module_in_tx(
             params![version_id, trashed_ms, batch_id],
         )?;
     }
-    convert_fixed_head_entries_to_latest_on_trash(tx, &version_ids)?;
+    // A whole-module removal preserves the original policy for restoration.
     // Every version of the module just went into the bin,
     // the pinned one with them: the pin clears here (line
     // YC), and a later module restore does not pull it
@@ -1272,4 +1276,95 @@ pub fn combine_modules_into_new(
         version,
         source_module_ids: source_module_ids.to_vec(),
     })
+}
+
+// The release and the workspace can start on the same commit. Move each
+// pointer independently so historical commits always retain their entries.
+fn revise_policies(tx:&Connection,kind:&str,owner:&str,branch:&str,old:&str,changes:&[(i64,String)]) -> rusqlite::Result<String> {
+    let new=crate::auth::new_id("ic");
+    let now=crate::auth::now_ms();
+    tx.execute("INSERT INTO module_index_commits SELECT ?1,index_id,branch,id,'system','调整版本引用策略',?2
+        FROM module_index_commits WHERE id=?3",params![new,now,old])?;
+    tx.execute("INSERT INTO module_index_entries SELECT ?1,position,module_id,version_id,language,policy_json,entry_json
+        FROM module_index_entries WHERE commit_id=?2",params![new,old])?;
+    for (position,policy) in changes {
+        tx.execute("UPDATE module_index_entries SET policy_json=?3 WHERE commit_id=?1 AND position=?2",
+            params![new,position,policy])?;
+    }
+    if kind=="branch" {
+        tx.execute("UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2 AND head_commit_id=?4",
+            params![owner,branch,new,old])?;
+    } else {
+        tx.execute("INSERT OR IGNORE INTO release_repair_log VALUES(?1,?2,?3)",params![owner,old,now])?;
+        tx.execute("UPDATE module_index_release_tags SET commit_id=?2 WHERE id=?1 AND commit_id=?3",params![owner,new,old])?;
+        if tx.prepare("SELECT 1 FROM sqlite_master WHERE name='showroom'")?.exists([])? {
+            tx.execute("UPDATE showroom SET canon_commit_id=?2 WHERE canon_index_id=?1",params![owner,new])?;
+        }
+    }
+    tx.execute("UPDATE version_relock SET converted_commit=?4 WHERE owner_kind=?1 AND owner_id=?2 AND branch=?3 AND converted_commit=?5",
+        params![kind,owner,branch,new,old])?;
+    Ok(new)
+}
+
+fn convert_release_locks(tx:&Connection,versions:&[String])->rusqlite::Result<()>{
+    let mut stmt=tx.prepare("SELECT t.id,t.branch,t.commit_id,e.position,e.policy_json,e.version_id
+        FROM module_index_release_tags t JOIN module_index_entries e ON e.commit_id=t.commit_id
+        WHERE e.version_id=?1")?;
+    for version in versions {
+        let rows=stmt.query_map([version],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+            r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?)))?.collect::<Result<Vec<_>,_>>()?;
+        let mut grouped=std::collections::BTreeMap::new();
+        for (id,branch,commit,pos,policy) in rows {
+            if !entry_policy_is_latest(&policy) {
+                grouped.entry((id,branch,commit)).or_insert_with(Vec::new).push((pos,policy));
+            }
+        }
+        for ((id,branch,old),locks) in grouped {
+            let changed=locks.iter().map(|(p,_)|(*p,r#"{"mode":"latest"}"#.to_string())).collect::<Vec<_>>();
+            let new=revise_policies(tx,"release",&id,&branch,&old,&changed)?;
+            for (pos,policy) in locks {
+                tx.execute("INSERT OR REPLACE INTO version_relock VALUES(?1,'release',?2,?3,?4,?5,?6)",
+                    params![version,id,branch,new,pos,policy])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_locks(tx:&Connection,id:&str,relock:bool)->rusqlite::Result<()>{
+    if relock {
+        let mut stmt=tx.prepare("SELECT owner_kind,owner_id,branch,converted_commit,position,previous_policy
+            FROM version_relock v WHERE version_id=?1 AND
+            ((owner_kind='branch' AND EXISTS (SELECT 1 FROM module_index_branches b WHERE b.index_id=v.owner_id
+                AND b.name=v.branch AND b.head_commit_id=v.converted_commit))
+            OR (owner_kind='release' AND EXISTS (SELECT 1 FROM module_index_release_tags t
+                WHERE t.id=v.owner_id AND t.commit_id=v.converted_commit)))")?;
+        let mut groups=std::collections::BTreeMap::new();
+        let mut rows=stmt.query([id])?;
+        while let Some(r)=rows.next()? {
+            let key=(r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?);
+            groups.entry(key).or_insert_with(Vec::new).push((r.get(4)?,r.get(5)?));
+        }
+        for ((kind,owner,branch,old),changes) in groups{
+            revise_policies(tx,&kind,&owner,&branch,&old,&changes)?;
+        }
+        tx.execute("DELETE FROM product_version_fallback WHERE version_id=?1",[id])?;
+    }
+    tx.execute("DELETE FROM version_relock WHERE version_id=?1",[id])?;
+    Ok(())
+}
+
+impl crate::store::Store {
+    pub fn version_lock_count(&self,id:&str)->Result<i64,String>{
+        self.conn.query_row("SELECT (SELECT COUNT(*) FROM version_relock WHERE version_id=?1)
+            +(SELECT COUNT(*) FROM product_version_fallback WHERE version_id=?1)",[id],|r|r.get(0)).map_err(|e|e.to_string())
+    }
+
+    pub fn restore_with_locks(&mut self,id:&str,relock:bool)->Result<VersionRestoreOutcome,String>{
+        let tx=self.conn.transaction().map_err(|e|e.to_string())?;
+        let restored=restore_version_in_tx(&tx,id).map_err(|e|e.to_string())?;
+        restore_locks(&tx,id,relock).map_err(|e|e.to_string())?;
+        tx.commit().map_err(|e|e.to_string())?;
+        Ok(restored)
+    }
 }

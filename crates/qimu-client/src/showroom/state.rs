@@ -52,6 +52,7 @@ pub(crate) enum OrgTreeSel {
 }
 
 pub(crate) struct ShowroomState {
+    pub(crate) missing_release: Option<(String,Vec<(usize,String,String,bool)>)>,
     pub(crate) releases: Option<ReleaseBrowser>,
     pub(crate) zone: String, // all | org | library | inbox | groups
     /// One-shot landing correction for the org zone (org
@@ -240,6 +241,7 @@ impl Default for ShowroomState {
             group_id: None,
             org_tree_sel: None,
             org_tree_closed: std::collections::HashSet::new(),
+            missing_release:None,
             releases: None,
             selected_card: None,
             multi: Vec::new(),

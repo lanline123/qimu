@@ -115,7 +115,51 @@ impl App {
     pub(crate) fn showroom_deck(&mut self, ui: &mut egui::Ui, st: &mut DeckState) {
         let item = st.item.clone();
         let id = s(&item, "id");
-        if let Ok(refs) = self.reference_snapshot() {
+        let release = s(&item,"canon_index_id");
+        if release.starts_with("release_") {
+            let commit=s(&item,"canon_commit_id");
+            if self.showroom.missing_release.as_ref().map(|v|&v.0)!=Some(&commit) {
+                if let Some(local)=&self.local {
+                    let store=local.store.lock().unwrap();
+                    self.showroom.missing_release=Some((commit.clone(),store.missing_release_entries(&release).unwrap_or_default()));
+                }
+            }
+            let mut refresh=item["refresh_release"]==true;
+            if let Some((_,missing))=self.showroom.missing_release.clone(){
+                for (pos,mid,name,restore) in missing{
+                    egui::Frame::group(ui.style()).show(ui,|ui|{
+                        ui.horizontal_wrapped(|ui|{
+                            ui.strong(format!("{} · {} · 暂无可用版本",pos+1,name));
+                            if restore && ui.button("恢复模块").clicked(){self.restore_missing_module(&mid);refresh=true;}
+                            if ui.button("替换模块").clicked(){
+                                self.release_replace_open(release.clone(),commit.clone(),pos,mid);
+                            }
+                            if ui.button("移除引用").clicked(){
+                                if let Some(local)=&self.local{
+                                    let store=local.store.lock().unwrap();
+                                    match store.repair_release_entry(&release,&commit,pos,&[]){
+                                        Ok(next)=>{st.item["canon_commit_id"]=json!(next);refresh=true;}
+                                        Err(e)=>self.msg=e,
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+            if refresh{
+                self.showroom.missing_release=None;
+                st.item["refresh_release"]=json!(false);
+                let lang=st.view_lang.clone().unwrap_or_else(||self.pref_lang());
+                if let Some(pres)=self.canon_item_presentation_at(&st.item,&lang){
+                    let (pages,titles,_)=canon_presentation_rows(&pres);
+                    st.pages=pages;st.titles=titles;
+                    st.item["canon_entries"]=json!(pres.resolved_entries());
+                }
+                self.refresh_local();
+                self.reload_release_browser();
+            }
+        } else if let Ok(refs) = self.reference_snapshot() {
             if let Some((_, modules)) = refs.shows.get(&id) {
                 for mid in modules {
                     if let Some(name) = refs.missing.get(mid) {

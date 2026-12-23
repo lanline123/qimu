@@ -30,6 +30,14 @@ impl App {
         }
     }
 
+    pub(crate) fn reload_release_browser(&mut self){
+        if let Some(old)=self.showroom.releases.take() {
+            if let Ok(mut fresh)=self.load_releases(&old.show){
+                fresh.search=old.search;
+                self.showroom.releases=Some(fresh);
+            }
+        }
+    }
     fn load_releases(&self, show: &str) -> Result<ReleaseBrowser, String> {
         let local = self.local.as_ref().ok_or("本地库未打开")?;
         let lang = self.pref_lang();

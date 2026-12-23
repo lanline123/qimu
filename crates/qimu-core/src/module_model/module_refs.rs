@@ -55,7 +55,11 @@ impl crate::store::Store {
                       AND (t2.major,t2.minor,t2.patch) > (t.major,t.minor,t.patch))
              )
              SELECT DISTINCT coalesce(i.id,r.ix),coalesce(i.name,''),r.mid,r.kind,r.sid,r.title,
-                    m.id IS NULL OR t.module_id IS NOT NULL,coalesce(m.name,n.name,r.mid),t.module_id IS NOT NULL
+                    m.id IS NULL OR t.module_id IS NOT NULL OR NOT EXISTS(
+                      SELECT 1 FROM module_versions v WHERE v.module_id=r.mid AND v.kind='formal'
+                      AND NOT EXISTS(SELECT 1 FROM module_version_trash x WHERE x.version_id=v.id)
+                      AND NOT EXISTS(SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)),
+                    coalesce(m.name,n.name,r.mid),t.module_id IS NOT NULL
              FROM refs r LEFT JOIN module_indexes i ON i.id=r.ix
              LEFT JOIN modules m ON m.id=r.mid
              LEFT JOIN module_trash t ON t.module_id=r.mid

@@ -205,11 +205,11 @@ impl App {
     /// still free, else the standing generation rule
     /// produces a new one) and the user is told when a
     /// renumber happened — the wording mirrors that arm's.
-    pub(crate) fn trash_canon_restore(&mut self, row: &CanonTrashRow) -> bool {
+    pub(crate) fn trash_canon_restore(&mut self, row: &CanonTrashRow, restore_locks:bool) -> bool {
         match self.call_work(
             "POST",
             &format!("/v1/module-versions/{}/restore", row.version_id),
-            None,
+            Some(json!({"restore_locks":restore_locks})),
         ) {
             Ok(resp) => {
                 let renumbered = resp

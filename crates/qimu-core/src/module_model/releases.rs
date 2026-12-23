@@ -695,3 +695,43 @@ impl Store {
         Ok(id)
     }
 }
+
+impl Store {
+    pub fn missing_release_entries(&self,release:&str)->Result<Vec<(usize,String,String,bool)>,String>{
+        let mut stmt=self.conn.prepare("SELECT e.position,e.module_id,coalesce(m.name,n.name,e.module_id),x.module_id IS NOT NULL
+            FROM module_index_release_tags t JOIN module_index_entries e ON e.commit_id=t.commit_id
+            LEFT JOIN modules m ON m.id=e.module_id LEFT JOIN purged_module_names n ON n.module_id=e.module_id
+            LEFT JOIN module_trash x ON x.module_id=e.module_id WHERE t.id=?1
+            AND (x.module_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM module_versions v WHERE v.module_id=e.module_id
+              AND v.kind='formal' AND NOT EXISTS(SELECT 1 FROM module_version_trash z WHERE z.version_id=v.id)
+              AND NOT EXISTS(SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)))
+            ORDER BY e.position").map_err(db)?;
+        let result=stmt.query_map([release],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(db)?
+            .collect::<Result<Vec<_>,_>>().map_err(db)?;
+        Ok(result)
+    }
+
+    pub fn repair_release_entry(&self,release:&str,commit:&str,pos:usize,replacements:&[ModuleIndexEntry])->Result<String,String>{
+        let tx=self.conn.unchecked_transaction().map_err(db)?;
+        if !self.missing_release_entries(release)?.iter().any(|r|r.0==pos) {return Err("该位置已恢复或已修改".into())}
+        let now=crate::auth::now_ms();
+        let next=crate::auth::new_id("ic");
+        if tx.execute("INSERT INTO module_index_commits SELECT ?1,c.index_id,t.branch,c.id,'system','修复缺失模块',?2
+            FROM module_index_commits c JOIN module_index_release_tags t ON t.commit_id=c.id WHERE t.id=?3 AND c.id=?4",
+            params![next,now,release,commit]).map_err(db)?!=1{return Err("版本已更新，请重新打开".into())}
+        tx.execute("INSERT INTO module_index_entries SELECT ?1,CASE WHEN position>?2 THEN position+?3 ELSE position END,
+            module_id,version_id,language,policy_json,entry_json FROM module_index_entries WHERE commit_id=?4 AND position<>?2",
+            params![next,pos,replacements.len() as i64-1,commit]).map_err(db)?;
+        for (offset,row) in replacements.iter().enumerate(){
+            let v=self.get_module_version(&row.version_id)?.filter(|v|v.trashed_ms.is_none()&&v.kind==VersionKind::Formal).ok_or("请选择可用的正式版")?;
+            let payload=serde_json::json!({"module_id":v.module_id,"version_id":v.id,"entry_id":crate::auth::new_id("entry"),"language":row.language});
+            tx.execute("INSERT INTO module_index_entries VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![next,pos+offset,v.module_id,v.id,row.language,row.policy_json,payload.to_string()]).map_err(db)?;
+        }
+        tx.execute("INSERT INTO release_repair_log VALUES(?1,?2,?3)",params![release,commit,now]).map_err(db)?;
+        tx.execute("UPDATE module_index_release_tags SET commit_id=?2 WHERE id=?1",params![release,next]).map_err(db)?;
+        tx.execute("UPDATE showroom SET canon_commit_id=?2 WHERE canon_index_id=?1",params![release,next]).map_err(db)?;
+        tx.commit().map_err(db)?;
+        Ok(next)
+    }
+}

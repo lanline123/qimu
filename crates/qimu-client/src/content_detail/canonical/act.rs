@@ -230,7 +230,7 @@ impl App {
                     Ok(None)
                 }
                 CanonicalAct::TrashVersion(version_id) => {
-                    self.call_work(
+                    let result = self.call_work(
                         "DELETE",
                         &format!("/v1/module-versions/{version_id}"),
                         None,
@@ -248,6 +248,8 @@ impl App {
                     // standing loaded flag: a version
                     // trashed here invalidates its list.
                     self.trash.loaded = false;
+                    let count=result["converted"].as_i64().unwrap_or(0);
+                    if count>0 {return Ok(Some(format!("版本已移入回收站，{count} 处引用已改为跟随最新版本。无正式版本时保留占位。")))}
                     Ok(Some(tr("版本已移入回收站").to_string()))
                 }
                 CanonicalAct::RestoreVersion(version_id) => {

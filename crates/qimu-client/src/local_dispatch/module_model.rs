@@ -80,7 +80,7 @@ pub(super) fn dispatch(
             ("POST", ["v1", "module-versions", version_id, "republish"]) => post_module_versions_by_version_id_republish(local, body, version_id),
             ("GET", ["v1", "modules", module_id, "import-stats"]) => get_modules_by_module_id_import_stats(local, module_id),
             ("DELETE", ["v1", "module-versions", version_id]) => delete_module_versions_by_version_id(local, version_id),
-            ("POST", ["v1", "module-versions", version_id, "restore"]) => post_module_versions_by_version_id_restore(local, version_id),
+            ("POST", ["v1", "module-versions", version_id, "restore"]) => post_module_versions_by_version_id_restore(local, version_id, body),
             ("POST", ["v1", "module-versions", version_id, "purge"]) => post_module_versions_by_version_id_purge(local, version_id),
             ("GET", ["v1", "module-versions", version_id]) => get_module_versions_by_version_id(local, version_id),
             ("GET", ["v1", "module-versions", version_id, "languages"]) => get_module_versions_by_version_id_languages(local, version_id),
@@ -339,12 +339,12 @@ fn delete_module_versions_by_version_id(local: &LocalStore, version_id: &str) ->
     // not physical removal (rulings 2026-12-05 23:46-23:48).
     let mut store = local.store.lock().unwrap();
     store.delete_module_version(version_id)?;
-    Ok(json!({ "ok": true }))
+    Ok(json!({ "ok": true, "converted":store.version_lock_count(version_id)? }))
 }
 
-fn post_module_versions_by_version_id_restore(local: &LocalStore, version_id: &str) -> Result<Value, String> {
+fn post_module_versions_by_version_id_restore(local: &LocalStore, version_id: &str, body: &Value) -> Result<Value, String> {
     let mut store = local.store.lock().unwrap();
-    let outcome = store.restore_module_version(version_id)?;
+    let outcome = store.restore_with_locks(version_id,body["restore_locks"].as_bool().unwrap_or(true))?;
     Ok(json!({
         "version": outcome.version,
         "renumbered": outcome.renumbered,

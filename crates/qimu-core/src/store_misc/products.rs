@@ -835,7 +835,7 @@ impl Store {
                 Ok(Some(pages))
             }
             PRODUCT_REF_MODULE_VERSION => {
-                let Some(version) = self.get_resolved_module_version(&material.ref_id)? else {
+                let Some(version) = self.active_product_version(material)? else {
                     return Ok(Some(Vec::new()));
                 };
                 let Some(content) = self.resolve_module_language_with_fallback(
@@ -876,6 +876,17 @@ impl Store {
     /// through the same consumption / recycle-bin chain,
     /// in the language the resolved version landed in).
     /// None for the legacy forms, as with the page read.
+    fn active_product_version(&self, material:&ProductMaterialRec) -> SResult<Option<crate::module_model::ModuleVersion>> {
+        use rusqlite::OptionalExtension;
+        let mid:Option<String> = self.conn.query_row(
+            "SELECT module_id FROM product_version_fallback WHERE material_id=?1 AND version_id=?2",
+            params![material.id,material.ref_id],|r|r.get(0)).optional().map_err(db_err)?;
+        if let Some(id)=mid{
+            return crate::module_model::latest_active_formal_version(&self.conn,&id).map_err(db_err);
+        }
+        self.get_resolved_module_version(&material.ref_id)
+    }
+
     pub fn product_material_canon_entries(
         &self,
         material: &ProductMaterialRec,
@@ -883,6 +894,7 @@ impl Store {
     ) -> SResult<Option<Vec<crate::module_model::ModuleIndexEntry>>> {
         match material.ref_kind.as_str() {
             PRODUCT_REF_MODULE_INDEX => {
+                if self.get_module_index(&material.ref_id)?.is_none(){return Ok(Some(Vec::new()));}
                 let Some(head) =
                     self.get_module_index_branch_head(&material.ref_id, "main")?
                 else {
@@ -923,7 +935,7 @@ impl Store {
                 Ok(Some(entries))
             }
             PRODUCT_REF_MODULE_VERSION => {
-                let Some(version) = self.get_resolved_module_version(&material.ref_id)? else {
+                let Some(version) = self.active_product_version(material)? else {
                     return Ok(Some(Vec::new()));
                 };
                 let Some(content) = self.resolve_module_language_with_fallback(
@@ -935,7 +947,7 @@ impl Store {
                     return Ok(Some(Vec::new()));
                 };
                 Ok(Some(vec![crate::module_model::ModuleIndexEntry {
-                    version_id: material.ref_id.clone(),
+                    version_id: version.id.clone(),
                     language: content.language,
                     policy_json: String::new(),
                     entry_json: String::new(),
@@ -1060,7 +1072,7 @@ impl Store {
         };
         match material.ref_kind.as_str() {
             PRODUCT_REF_MODULE_VERSION => {
-                if let Some(version) = self.get_resolved_module_version(&material.ref_id)? {
+                if let Some(version) = self.active_product_version(material)? {
                     for content in self.list_module_languages(&version.id)? {
                         push(&mut out, &content.language);
                     }

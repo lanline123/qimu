@@ -417,6 +417,10 @@ impl<'a> ConfirmSpec<'a> {
 /// outcome — Confirmed, Alt and Cancelled all end the
 /// prompt; Pending keeps it for the next frame.
 pub(super) fn confirm(ctx: &egui::Context, id: egui::Id, spec: ConfirmSpec<'_>) -> ConfirmOutcome {
+    confirm_with_option(ctx,id,spec,None)
+}
+
+pub(super) fn confirm_with_option(ctx:&egui::Context,id:egui::Id,spec:ConfirmSpec<'_>,mut option:Option<(&mut bool,&str)>) -> ConfirmOutcome {
     let mut outcome = ConfirmOutcome::Pending;
     let mut modal = ModalSpec::new(id, spec.title, spec.icon.unwrap_or(ChromeIcon::Bell));
     if spec.icon.is_none() {
@@ -438,6 +442,7 @@ pub(super) fn confirm(ctx: &egui::Context, id: egui::Id, spec: ConfirmSpec<'_>) 
         } else {
             body(ui);
         }
+        if let Some((checked,label))=option.take(){ui.checkbox(checked,label);}
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(10.0);

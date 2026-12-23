@@ -1583,19 +1583,12 @@ impl Store {
                     drop(stmt);
                     canon_index_ids.extend(indexes);
                 }
-                if !canon_index_ids.is_empty() {
-                    return Err(format!("目录内有 {} 个索引，无法随文件夹回收。请使用「只删除文件夹」或先移出索引。", canon_index_ids.len()));
-                }
                 let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-                // Canonical modules into the bin — same
-                // transaction as the folder rows, so the
-                // subtree delete is atomic (indexes cannot
-                // be present: the guard above refused). A
-                // module already
-                // binned keeps its own batch (its versions
-                // were binned individually or by an earlier
-                // module delete; this delete does not adopt
-                // them).
+                for id in &canon_index_ids {
+                    if !crate::module_model::is_index_trashed(&tx,id).map_err(db_err)?{
+                        crate::module_model::bin_index(&tx,id).map_err(db_err)?;
+                    }
+                }
                 for mid in &canon_modules {
                     let binned: i64 = tx
                         .query_row(
@@ -2011,6 +2004,17 @@ impl Store {
                         });
                     }
                 }
+                for fid in &subtree_ids {
+                    let mut stmt=self.conn.prepare("SELECT id,name FROM module_indexes WHERE folder_id=?1").map_err(db_err)?;
+                    let rows=stmt.query_map([fid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(db_err)?;
+                    for row in rows{
+                        let (id,title)=row.map_err(db_err)?;
+                        contents.push(FolderTrashContent{
+                            kind:"module_index".into(),title,home_folder_id:fid.clone(),
+                            had_trash_row:crate::module_model::is_index_trashed(&self.conn,&id).map_err(db_err)?,object_id:id,
+                        });
+                    }
+                }
                 let unfiled_products: Vec<(String, String)> = Vec::new();
                 Ok(FolderDeleteSnapshot {
                     trash_mode: true,
@@ -2092,6 +2096,12 @@ impl Store {
         }
         if snap.trash_mode {
             for c in &snap.contents {
+                if c.kind=="module_index" {
+                    if !c.had_trash_row && crate::module_model::is_index_trashed(&tx,&c.object_id).map_err(db_err)?{
+                        crate::module_model::restore_index(&tx,&c.object_id).map_err(db_err)?;
+                    }
+                    continue
+                }
                 if c.kind == "module" {
                     // A module the delete binned comes back
                     // through restore_module; one binned

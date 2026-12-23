@@ -113,6 +113,7 @@ impl App {
     /// its own, so the source deck stays underneath and back
     /// returns to it in one step.
     pub(crate) fn push_showroom_deck(&mut self, item: &Value) {
+        self.showroom.missing_release=None;
         self.note_recent("showroom", &s(item, "id"), &s(item, "title"), "");
         self.showroom.stack.push(SrFrame::Deck(DeckState {
             item: item.clone(),

@@ -516,6 +516,19 @@ fn install_transaction(conn: &Connection, migrate: bool) -> rusqlite::Result<()>
             UNIQUE(index_id,branch,tag),
             UNIQUE(index_id,branch,major,minor,patch)
          );
+         CREATE TABLE IF NOT EXISTS index_folder_links (
+            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+            folder_id TEXT NOT NULL, PRIMARY KEY(index_id,folder_id)
+         );
+         CREATE TABLE IF NOT EXISTS version_relock (
+            version_id TEXT NOT NULL REFERENCES module_versions(id) ON DELETE CASCADE,
+            owner_kind TEXT NOT NULL,owner_id TEXT NOT NULL,branch TEXT NOT NULL,
+            converted_commit TEXT NOT NULL,position INTEGER NOT NULL,previous_policy TEXT NOT NULL,
+            PRIMARY KEY(version_id,owner_kind,owner_id,branch,position)
+         );
+         CREATE TABLE IF NOT EXISTS product_version_fallback (
+            material_id TEXT PRIMARY KEY,module_id TEXT NOT NULL,version_id TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS release_preferences (
             showroom_id TEXT PRIMARY KEY,default_release TEXT,custom_title INTEGER NOT NULL DEFAULT 0,
             cover_page_id TEXT,cover_image BLOB

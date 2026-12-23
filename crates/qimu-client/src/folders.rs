@@ -2203,7 +2203,7 @@ impl App {
                 );
                 ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new("连同内容删除：目录包含索引时会停止操作，请先移出索引或选择「只删除文件夹」。其他内容移入回收站。")
+                    egui::RichText::new("文件夹内的索引、模块和产品将一起移入回收站。")
                         .size(13.5)
                         .color(palette_color(TEXT_MAIN)),
                 );

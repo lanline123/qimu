@@ -58,6 +58,7 @@ pub(crate) fn delete_index_rows(conn: &mut Connection, index_id: &str) -> rusqli
 /// by user ruling 2026-12-21 even now that indexes have a
 /// bin of their own.)
 fn ensure_index_unreferenced(tx: &Connection, index_id: &str) -> rusqlite::Result<()> {
+    // Legacy direct anchors still depend on their original workspace.
     // Reference guard (user ruling 2026-12-20: both
     // guards kept whole): an index still referenced by a
     // showroom item, a product material, a folder's main
@@ -105,42 +106,9 @@ fn ensure_index_unreferenced(tx: &Connection, index_id: &str) -> rusqlite::Resul
             )));
         }
     }
-    for (table, predicate, label) in [
-        ("product_materials", "ref_kind='module_index' AND ref_id=?1", "产品材料"),
-        ("shares", "item_kind='module_index' AND item_id=?1", "分享"),
-        ("link_shares", "source_kind='module_index' AND source_id=?1", "分享链接"),
-    ] {
-        if has_table(table)? {
-            let count: i64 = tx.query_row(
-                &format!("SELECT count(*) FROM {table} WHERE {predicate}"),
-                [index_id],
-                |r| r.get(0),
-            )?;
-            if count > 0 {
-                return Err(rusqlite::Error::InvalidParameterName(format!(
-                    "仍有 {count} 个{label}引用本索引，请先撤销或替换引用"
-                )));
-            }
-        }
-    }
-    if has_table("folders")? {
-        let has_column: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('folders') WHERE name='main_index_id')",
-            [],
-            |r| r.get(0),
-        )?;
-        if has_column {
-            let count: i64 = tx.query_row(
-                "SELECT count(*) FROM folders WHERE main_index_id=?1",
-                [index_id],
-                |r| r.get(0),
-            )?;
-            if count > 0 {
-                return Err(rusqlite::Error::InvalidParameterName(format!(
-                    "仍有 {count} 个文件夹把本索引设为主索引，请先取消主索引设置"
-                )));
-            }
-        }
+    if has_table("folders")? && tx.prepare("SELECT 1 FROM pragma_table_info('folders') WHERE name='main_index_id'")?.exists([])? {
+        tx.execute("INSERT OR IGNORE INTO index_folder_links SELECT ?1,id FROM folders WHERE main_index_id=?1",[index_id])?;
+        tx.execute("UPDATE folders SET main_index_id=NULL WHERE main_index_id=?1",[index_id])?;
     }
     Ok(())
 }
@@ -154,6 +122,11 @@ pub(crate) fn delete_index_rows_in_tx(
     index_id: &str,
 ) -> rusqlite::Result<()> {
     ensure_index_unreferenced(tx, index_id)?;
+    for (table,kind,id) in [("shares","item_kind","item_id"),("link_shares","source_kind","source_id")] {
+        if tx.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?.exists([table])? {
+            tx.execute(&format!("DELETE FROM {table} WHERE {kind}='module_index' AND {id}=?1"),[index_id])?;
+        }
+    }
     // A purged workspace relinquishes its tags. A live or binned
     // presentation still owns the exact same tag and commit.
     tx.execute(
@@ -202,6 +175,11 @@ pub(crate) fn delete_index_rows_in_tx(
 /// mistakes a no-op for a delete.
 pub fn delete_index(conn: &mut Connection, index_id: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    bin_index(&tx,index_id)?;
+    tx.commit()
+}
+
+pub(crate) fn bin_index(tx:&Connection,index_id:&str)->rusqlite::Result<()> {
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM module_indexes WHERE id=?1)",
         params![index_id],
@@ -215,12 +193,12 @@ pub fn delete_index(conn: &mut Connection, index_id: &str) -> rusqlite::Result<(
             "索引已在回收站".into(),
         ));
     }
-    ensure_index_unreferenced(&tx, index_id)?;
+    ensure_index_unreferenced(tx, index_id)?;
     tx.execute(
         "INSERT INTO module_index_trash(index_id,trashed_ms) VALUES(?1,?2)",
         params![index_id, crate::auth::now_ms()],
     )?;
-    tx.commit()
+    Ok(())
 }
 
 /// Restore a binned index: drop its bin row and it
@@ -239,6 +217,11 @@ pub fn restore_index(conn: &Connection, index_id: &str) -> rusqlite::Result<()> 
             "索引不在回收站，无法恢复".into(),
         ));
     }
+    if conn.prepare("SELECT 1 FROM pragma_table_info('folders') WHERE name='main_index_id'")?.exists([])? {
+        conn.execute("UPDATE folders SET main_index_id=?1 WHERE coalesce(main_index_id,'')='' AND id IN
+            (SELECT folder_id FROM index_folder_links WHERE index_id=?1)",[index_id])?;
+    }
+    conn.execute("DELETE FROM index_folder_links WHERE index_id=?1",[index_id])?;
     Ok(())
 }
 
