@@ -125,7 +125,9 @@ impl App {
         // frame before anything renders (see
         // export_batch_step).
         self.export_batch_step();
-        ui.spacing_mut().item_spacing.x = 6.0;
+        // Icon pitch (user 2026-12-23): the 更多 toggle is gone,
+        // so the surviving icons breathe at a 10px gap.
+        ui.spacing_mut().item_spacing.x = 10.0;
         // Snapshot of the open deck, cloned out of the frame: the
         // handlers below need &mut self. The deck frame is
         // the thumbnails page (user ruling 2026-11-30: the
@@ -963,16 +965,11 @@ impl App {
         {
             self.deckbar_back();
         }
-        let key = ui.make_persistent_id(("deckbar_more", self.page.label()));
-        let mut expanded = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
-        if ui.small_button(if expanded { tr("收起") } else { tr("更多") })
-            .on_hover_text(tr("显示不可用的操作及原因")).clicked()
-        {
-            expanded = !expanded;
-            ui.data_mut(|d| d.insert_temp(key, expanded));
-        }
-        let tools = DeckTools { expanded };
-        if expanded { tool_vsep(ui); }
+        // No 更多 toggle (user ruling 2026-12-23): the bar
+        // stays in its compact form — enabled actions and
+        // the active view only, in their original order.
+        let tools = DeckTools;
+        tool_vsep(ui);
         // The five views' canonical seats (line WC): the
         // #30 wall and the index face light the group on
         // their own targets beside the page-scoped target.
@@ -1321,7 +1318,6 @@ impl App {
                 self.open_view(ui, ViewKind::Normal, target);
             }
         }
-        if expanded { tool_vsep(ui); }
         // 导出 PDF / 导出 PPTX (user ruling 2026-12-02):
         // three contexts, in priority order — the page's own
         // context outranks the standing deck snapshot, so a
@@ -1454,7 +1450,6 @@ impl App {
                 self.export_showroom_pptx(&item);
             }
         }
-        if expanded { tool_vsep(ui); }
         if editing {
             // sdBlockSave — 覆盖保存 (106 full editor): the
             // overwrite landing (App::land_overwrite) driven
@@ -1927,7 +1922,6 @@ impl App {
         // immediately right of the page-number chip (user
         // ruling 2026-11-30; see page_footer, which reads
         // the same wall_multi / entry_targets sets).
-        if expanded { tool_vsep(ui); }
         // sdInfo — the deck's metadata panel (T5 ruling
         // 2026-11-24: defined, not deleted). Its slot sits in
         // the first group beside sdCache: the prototype's
@@ -2068,7 +2062,6 @@ impl App {
             }
         }
 
-        if expanded { tool_vsep(ui); }
         // External-open group (user ruling 2026-11-30) —
         // added last in this right-to-left layout, so it
         // reads as the bar's leftmost group, in reading
@@ -2847,10 +2840,10 @@ impl App {
 }
 
 
-/// Compact mode keeps enabled actions and the active view in their original order.
-struct DeckTools {
-    expanded: bool,
-}
+/// Compact bar (user ruling 2026-12-23, 更多 toggle removed):
+/// enabled actions and the active view in their original order;
+/// unavailable actions and their placeholders stay hidden.
+struct DeckTools;
 
 impl DeckTools {
     fn tool(
@@ -2862,15 +2855,13 @@ impl DeckTools {
         selected: bool,
         editor: bool,
     ) -> Option<egui::Response> {
-        (self.expanded || enabled || selected)
+        (enabled || selected)
             .then(|| ChromeIcons.tool(ui, icon, label, enabled, selected, editor))
     }
 
-    fn placeholder(&self, ui: &mut egui::Ui, icon: ChromeIcon, label: &str) {
-        if !self.expanded { return; }
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-        let glyph = palette_color(TEXT_WEAK).gamma_multiply(0.5);
-        ChromeIcons.paint(ui, icon, rect.center(), 14.0, glyph);
-        resp.on_hover_text(tr(label));
+    fn placeholder(&self, _ui: &mut egui::Ui, _icon: ChromeIcon, _label: &str) {
+        // Unavailable-action placeholders retired with the
+        // 更多 toggle; the seat stays so call sites keep
+        // naming the action they stand for.
     }
 }
