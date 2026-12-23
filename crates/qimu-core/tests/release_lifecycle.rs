@@ -723,3 +723,231 @@ fn repairing_a_missing_release_entry_refuses_a_duplicate_slot() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn sql_count(root: &std::path::Path, sql: &str) -> i64 {
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn sql_exec(root: &std::path::Path, sql: &str) {
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    conn.execute_batch(sql).unwrap();
+}
+
+#[test]
+fn detached_tag_reattaches_keeping_id_and_number() {
+    let (root, mut s, index, first) = seed("release-reattach");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let tag = s.showroom_release_history(&show).unwrap().remove(0);
+    assert_eq!(tag.tag, "v1.0.0");
+    // The tag floats detached (the show still owns it);
+    // its release_numbers row is gone too, as after an
+    // index purge's FK cascade.
+    s.detach_index_tag(&index, &first, "main").unwrap();
+    assert_eq!(s.release_source_index(&tag.id).unwrap(), None);
+    sql_exec(&root, "DELETE FROM release_numbers");
+    // Republishing the same commit reattaches the very
+    // same release — same id, same number — instead of
+    // minting a new tag, and backfills release_numbers.
+    let again = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    assert_eq!(again, show);
+    let history = s.showroom_release_history(&show).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, tag.id);
+    assert_eq!(history[0].tag, "v1.0.0");
+    assert_eq!(
+        (history[0].number.major, history[0].number.minor, history[0].number.patch),
+        (1, 0, 0)
+    );
+    assert_eq!(s.release_source_index(&tag.id).unwrap().as_deref(), Some(index.as_str()));
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM release_numbers"), 1);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reattach_refuses_name_taken_while_detached_by_name() {
+    let (root, mut s, index, first) = seed("release-reattach-name");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let tag = s.showroom_release_history(&show).unwrap().remove(0);
+    s.detach_index_tag(&index, &first, "main").unwrap();
+    // While v1.0.0 floats, another commit takes the name.
+    let entries = s.read_module_index_entries(&first).unwrap();
+    let next = s
+        .commit_module_index_entries(&index, "main", "tester", "第二版", &entries)
+        .unwrap();
+    s.tag_index_commit(&index, None, Some(&next), Some("v1.0.0"))
+        .unwrap();
+    // Republishing the detached commit refuses with a
+    // friendly, named error — never a raw UNIQUE failure —
+    // and the retained release stays detached and intact.
+    let err = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap_err();
+    assert!(err.contains("Tag「v1.0.0」已被占用"), "{err}");
+    assert!(!err.contains("UNIQUE"), "{err}");
+    assert_eq!(s.release_source_index(&tag.id).unwrap(), None);
+    assert_eq!(s.showroom_release_history(&show).unwrap()[0].id, tag.id);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reattach_refuses_number_slot_taken_while_detached() {
+    let (root, mut s, index, first) = seed("release-reattach-slot");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let tag = s.showroom_release_history(&show).unwrap().remove(0);
+    s.rename_release_tag(&tag.id, "旧版").unwrap();
+    s.detach_index_tag(&index, &first, "main").unwrap();
+    sql_exec(&root, "DELETE FROM release_numbers");
+    // Another commit now occupies the 1.0.0 numeric slot
+    // under a different name.
+    let entries = s.read_module_index_entries(&first).unwrap();
+    let next = s
+        .commit_module_index_entries(&index, "main", "tester", "第二版", &entries)
+        .unwrap();
+    s.tag_index_commit(&index, None, Some(&next), Some("v1.0.0"))
+        .unwrap();
+    let err = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap_err();
+    assert!(err.contains("Tag「旧版」的版本号 v1.0.0 已被占用"), "{err}");
+    assert!(!err.contains("UNIQUE"), "{err}");
+    assert_eq!(s.release_source_index(&tag.id).unwrap(), None);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reattach_rename_refuses_sibling_name_in_same_show() {
+    let (root, mut s, index, first) = seed("release-reattach-rename");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let entries = s.read_module_index_entries(&first).unwrap();
+    let next = s
+        .commit_module_index_entries(&index, "main", "tester", "第二版", &entries)
+        .unwrap();
+    s.publish_local_release(&index, "main", &next, "tester")
+        .unwrap();
+    let history = s.showroom_release_history(&show).unwrap();
+    assert_eq!(history.len(), 2);
+    // Both tags float detached; renaming the older one
+    // onto its sibling's name through reattach must hit
+    // the rename guard, not silently rename a published
+    // version.
+    s.detach_index_tag(&index, &first, "main").unwrap();
+    s.detach_index_tag(&index, &next, "main").unwrap();
+    let sibling = history[0].tag.clone();
+    let err = s
+        .publish_index_commit(&index, &first, None, Some(&sibling))
+        .unwrap_err();
+    assert!(err.contains("演示中已有同名版本"), "{err}");
+    assert!(err.contains(&sibling), "{err}");
+    let after = s.showroom_release_history(&show).unwrap();
+    assert_eq!(after.len(), 2);
+    assert_ne!(after[0].tag, after[1].tag);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn removing_a_release_kills_its_fixed_shares_and_side_rows_only() {
+    let (root, mut s, index, first) = seed("release-fixed-share");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let entries = s.read_module_index_entries(&first).unwrap();
+    let next = s
+        .commit_module_index_entries(&index, "main", "tester", "第二版", &entries)
+        .unwrap();
+    s.publish_local_release(&index, "main", &next, "tester")
+        .unwrap();
+    let history = s.showroom_release_history(&show).unwrap();
+    let fixed_release = &history[1].id;
+    // One fixed-version share and one whole-show share,
+    // each with claim/dismissal/unlock side rows, plus a
+    // fixed link share.
+    sql_exec(
+        &root,
+        &format!(
+            "INSERT INTO shares(id,item_kind,item_id,title,from_user,target_kind,target_id,created_ms)
+               VALUES('shr-fixed','showroom','{show}@{fixed_release}','演示','tester','user','u1',1),
+                     ('shr-whole','showroom','{show}','演示','tester','user','u1',1);
+             INSERT INTO share_claims VALUES('shr-fixed','u1',1),('shr-whole','u1',1);
+             INSERT INTO share_dismissals VALUES('shr-fixed','u1',1),('shr-whole','u1',1);
+             INSERT INTO share_unlocks VALUES('shr-fixed','u1',1),('shr-whole','u1',1);
+             INSERT INTO link_shares(token_hash,title,from_user,file_hash,created_ms,source_kind,source_id)
+               VALUES('tok-fixed','演示','tester','h',1,'showroom','{show}@{fixed_release}'),
+                     ('tok-whole','演示','tester','h',1,'showroom','{show}');"
+        ),
+    );
+    s.remove_showroom_release(&show, fixed_release).unwrap();
+    // The fixed share and its link die; the whole-show
+    // share survives untouched.
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM shares WHERE id='shr-fixed'"), 0);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM shares WHERE id='shr-whole'"), 1);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM link_shares WHERE token_hash='tok-fixed'"), 0);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM link_shares WHERE token_hash='tok-whole'"), 1);
+    // No orphans in the three side tables; the surviving
+    // share keeps its rows.
+    for table in ["share_claims", "share_dismissals", "share_unlocks"] {
+        assert_eq!(
+            sql_count(&root, &format!("SELECT COUNT(*) FROM {table} WHERE share_id='shr-fixed'")),
+            0,
+            "{table} orphans"
+        );
+        assert_eq!(
+            sql_count(&root, &format!("SELECT COUNT(*) FROM {table} WHERE share_id='shr-whole'")),
+            1,
+            "{table} survivor rows"
+        );
+    }
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn purging_show_with_live_index_keeps_commit_and_cleans_shares() {
+    let (root, mut s, index, first) = seed("release-purge-show");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let tag = s.showroom_release_history(&show).unwrap().remove(0);
+    sql_exec(
+        &root,
+        &format!(
+            "INSERT INTO shares(id,item_kind,item_id,title,from_user,target_kind,target_id,created_ms)
+               VALUES('shr-whole','showroom','{show}','演示','tester','user','u1',1),
+                     ('shr-fixed','showroom','{show}@{0}','演示','tester','user','u1',1);
+             INSERT INTO share_claims VALUES('shr-whole','u1',1),('shr-fixed','u1',1);
+             INSERT INTO share_dismissals VALUES('shr-whole','u1',1),('shr-fixed','u1',1);
+             INSERT INTO share_unlocks VALUES('shr-whole','u1',1),('shr-fixed','u1',1);",
+            tag.id
+        ),
+    );
+    let bin = s.trash_add("showroom", &show, "标题", "", "tester").unwrap();
+    s.trash_purge(&bin.id).unwrap();
+    // The index is alive, so its commit and tag survive
+    // the show's purge.
+    assert!(s.get_module_index_commit(&first).unwrap().is_some());
+    assert_eq!(
+        s.module_index_commit_graph(&index).unwrap()["commits"][0]["tag"],
+        "v1.0.0"
+    );
+    // Both shares and every side row are gone.
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM shares"), 0);
+    for table in ["share_claims", "share_dismissals", "share_unlocks"] {
+        assert_eq!(sql_count(&root, &format!("SELECT COUNT(*) FROM {table}")), 0, "{table} orphans");
+    }
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
