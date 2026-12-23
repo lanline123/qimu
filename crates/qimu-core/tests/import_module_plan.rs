@@ -123,6 +123,33 @@ fn open_of_sectionless_deck_plans_one_block_named_after_the_stem() {
 }
 
 #[test]
+fn smart_open_of_sectionless_deck_proposes_chapter_blocks() {
+    // User report 2026-12-23: no automatic smart split on
+    // import. The smart open chunks a sectionless deck by
+    // section-opener shape (a fresh short title opens a
+    // block, same-title pages stay in it); the plain open
+    // keeps the whole-deck plan.
+    let root = temp_root("open-smart");
+    let mut store = Store::open(&root).unwrap();
+    let deck = deck_bytes(&["甲章", "甲章", "乙章", "乙章", "乙章"], None);
+    let opened = store
+        .open_module_import_smart(&deck, Some("zh"), "智能稿", true)
+        .unwrap();
+    assert!(opened.sections.is_none());
+    assert_eq!(opened.plan.len(), 2, "two proposed chapters");
+    assert_eq!(opened.plan[0].name, "甲章");
+    assert_eq!(opened.plan[0].pages, vec![0, 1]);
+    assert_eq!(opened.plan[1].name, "乙章");
+    assert_eq!(opened.plan[1].pages, vec![2, 3, 4]);
+    let plain = store
+        .open_module_import(&deck, Some("zh"), "智能稿")
+        .unwrap();
+    assert_eq!(plain.plan.len(), 1, "unattended open stays whole-deck");
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn planned_commit_into_a_module_lands_one_formal_version_per_block() {
     let root = temp_root("planned-module");
     let mut store = Store::open(&root).unwrap();

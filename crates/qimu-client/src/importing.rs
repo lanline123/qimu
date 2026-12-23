@@ -1142,6 +1142,13 @@ impl App {
                 }
             }
             let mut body = json!({ "filename": name, "data_base64": b64e(&bytes) });
+            // Smart split (user report 2026-12-23): every
+            // interactive import that is not an explicit
+            // per-page gesture opens with the chapter
+            // proposal, confirmed in the plan prompt.
+            if !per_page {
+                body["smart_split"] = json!(true);
+            }
             if let Some(l) = &lang {
                 body["language"] = json!(l);
             }
@@ -1553,17 +1560,15 @@ impl App {
     /// stay with the callers; this body is the pipeline
     /// itself, unchanged.
     ///
-    /// The plan this funnel runs is per-page (user ruling
-    /// 2026-12-03, reversing batch41's import-button
-    /// exception): every page lands as its own one-page
-    /// block, no section folding — the same caliber the
-    /// page wall's file paste and the page-side drop run.
-    /// Since line P5-8 the landing is canonical: one new
-    /// module per page, and the auto-built index covers
-    /// the deck with one follow-latest entry per module
-    /// (design §5.2's shape, replacing the legacy
-    /// locked-entry-per-page index this funnel used to
-    /// build). An explicit `lang` （导入为{语言}) rides as
+    /// The plan this funnel runs is the smart split (user
+    /// report 2026-12-23, superseding the 2026-12-03
+    /// per-page caliber for this funnel): real sections
+    /// chunk the deck, a sectionless deck is chunked by
+    /// the chapter proposal, and the plan prompt confirms
+    /// the blocks before they land as new modules under
+    /// the auto-built index. Explicit per-page gestures
+    /// (page-wall drop/paste) keep their own flag. An
+    /// explicit `lang` （导入为{语言}) rides as
     /// before, as every page's import language, ahead of
     /// auto-detection.
     pub(super) fn import_ppt_path(
@@ -1572,7 +1577,7 @@ impl App {
         folder_id: Option<String>,
         lang: Option<String>,
     ) {
-        self.import_ppt_path_scoped(path, folder_id, None, lang, true);
+        self.import_ppt_path_scoped(path, folder_id, None, lang, false);
     }
 
     /// import_ppt_path with an index-side landing (drag-and-
@@ -1665,7 +1670,7 @@ impl App {
                 };
                 ui.label(
                     egui::RichText::new(format!(
-                        "《{}》按章节分为 {} 块，{}。可改块名、把相邻两块合并、或删去不要的块；删去的块不会导入。",
+                        "《{}》智能拆分为 {} 块，{}。可改块名、把相邻两块合并、或删去不要的块；删去的块不会导入。",
                         prompt.filename,
                         prompt.blocks.len(),
                         target_note,

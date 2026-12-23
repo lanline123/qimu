@@ -2477,8 +2477,12 @@ fn post_module_imports_open(local: &LocalStore, body: &Value) -> Result<Value, S
     } else {
         filename
     };
+    let smart_split = body
+        .get("smart_split")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut store = local.store.lock().unwrap();
-    let opened = store.open_module_import(&bytes, language, open_name)?;
+    let opened = store.open_module_import_smart(&bytes, language, open_name, smart_split)?;
     let report = store.check_module_import_duplicate(&opened)?;
     let plan = opened.plan.clone();
     Ok(json!({

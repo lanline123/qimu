@@ -144,6 +144,8 @@ pub(crate) struct ModuleImportOpenReq {
     filename: String,
     #[serde(default)]
     language: Option<String>,
+    #[serde(default)]
+    smart_split: bool,
     data_base64: String,
 }
 
@@ -1575,10 +1577,16 @@ pub(crate) async fn open_module_import_v2(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
+    let smart_split = req.smart_split;
     let st_blk = st.clone();
     let (opened, report) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let mut store = st_blk.store.lock().unwrap();
-        let opened = store.open_module_import(&bytes, language.as_deref(), &filename)?;
+        let opened = store.open_module_import_smart(
+            &bytes,
+            language.as_deref(),
+            &filename,
+            smart_split,
+        )?;
         let report = store.check_module_import_duplicate(&opened)?;
         Ok((opened, report))
     })
@@ -2020,6 +2028,7 @@ mod import_route_tests {
             Json(ModuleImportOpenReq {
                 filename: filename.to_string(),
                 language: None,
+                smart_split: false,
                 data_base64: b64e(deck),
             }),
         )
@@ -2089,6 +2098,7 @@ mod import_route_tests {
             Json(ModuleImportOpenReq {
                 filename: "计划.pptx".to_string(),
                 language: None,
+                smart_split: false,
                 data_base64: b64e(&deck),
             }),
         )

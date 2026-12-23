@@ -1070,6 +1070,30 @@ impl Store {
         explicit_language: Option<&str>,
         filename: &str,
     ) -> Result<ModuleImportOpened, String> {
+        self.open_module_import_smart(bytes, explicit_language, filename, false)
+    }
+
+    /// `open_module_import` with the smart-split proposal
+    /// wired in (user report 2026-12-23: importing a PPT
+    /// showed no automatic smart split -- `propose_blocks`
+    /// existed but no import path ever called it, so a
+    /// sectionless deck planned as one whole-deck block).
+    /// With `smart_split`, a sectionless deck's default
+    /// plan is the proposer's chapter blocks (section
+    /// openers detected by title/body shape); real
+    /// sections still win, and a proposal of one block
+    /// keeps the whole-deck plan. Only interactive
+    /// callers opt in: the proposal is confirmed in the
+    /// plan prompt before anything lands, while
+    /// unattended roads (LAN save, CLI) keep the standing
+    /// section-or-whole plan.
+    pub fn open_module_import_smart(
+        &mut self,
+        bytes: &[u8],
+        explicit_language: Option<&str>,
+        filename: &str,
+        smart_split: bool,
+    ) -> Result<ModuleImportOpened, String> {
         // `filename` is the source file's real name; the
         // default plan names unnamed blocks after its
         // stem. A caller that only ever had the stem
@@ -1208,7 +1232,27 @@ impl Store {
         // imports fine without them must not start failing
         // over its section list.
         let sections = pptx::deck_sections(&package).ok().flatten();
-        let plan = default_import_plan(&sections, plans.len(), &stem);
+        let mut plan = default_import_plan(&sections, plans.len(), &stem);
+        if smart_split && sections.is_none() && plans.len() > 1 {
+            if let Ok(report) = crate::propose::propose_blocks(&package) {
+                if report.blocks.len() > 1 {
+                    plan = report
+                        .blocks
+                        .into_iter()
+                        .map(|b| ImportBlockSpec {
+                            name: if b.name.trim().is_empty() {
+                                stem.clone()
+                            } else {
+                                b.name
+                            },
+                            pages: b.pages,
+                            form: None,
+                            lang: None,
+                        })
+                        .collect();
+                }
+            }
+        }
         let known_pages = plans.iter().filter(|p| p.known_page_id.is_some()).count();
         Ok(ModuleImportOpened {
             pages: plans,
