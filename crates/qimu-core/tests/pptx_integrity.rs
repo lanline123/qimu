@@ -1441,3 +1441,39 @@ fn same_theme_different_layouts_keep_distinct_masters() {
     assert_eq!(merged.parts.keys().filter(|p| p.starts_with("ppt/theme/")).count(), 1);
     assert_export_clean(&merged, "different layout with identical theme");
 }
+
+#[test]
+fn layout_tags_are_compared_by_content_across_split_packages() {
+    fn tagged(file: &str, value: &str, number: &str) -> Package {
+        let mut deck = deck_a();
+        let master = "ppt/slideMasters/slideMaster1.xml";
+        let xml = deck.get_text(master).unwrap().replace("2147483649", number);
+        deck.parts.insert(master.into(), xml.into_bytes());
+        let sidecar = "ppt/slideLayouts/_rels/slideLayout1.xml.rels";
+        let xml = deck.get_text(sidecar).unwrap().replace(
+            "</Relationships>",
+            &format!(r#"<Relationship Id="rId2" Type="{R_NS}/tags" Target="../tags/{file}"/></Relationships>"#),
+        );
+        deck.parts.insert(sidecar.into(), xml.into_bytes());
+        let ct = "[Content_Types].xml";
+        let xml = deck.get_text(ct).unwrap().replace(
+            "</Types>",
+            &format!(r#"<Override PartName="/ppt/tags/{file}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.tags+xml"/></Types>"#),
+        );
+        deck.parts.insert(ct.into(), xml.into_bytes());
+        let xml = format!(r#"<p:tagLst xmlns:p="{P_NS}"><p:tag name="key" val="{value}"/></p:tagLst>"#);
+        deck.parts.insert(format!("ppt/tags/{file}"), xml.into_bytes());
+        deck
+    }
+    let a = tagged("tag7.xml", "alpha", "2147483649");
+    for (value, expected) in [("alpha", 1), ("beta", 2)] {
+        let b = tagged("tag2.xml", value, "2147483655");
+        let merged = assemble(&[a.clone(), b]).unwrap();
+        assert_eq!(slides(&merged).unwrap().len(), 4);
+        for dir in ["ppt/slideMasters/", "ppt/slideLayouts/", "ppt/tags/"] {
+            let count = merged.parts.keys().filter(|p| p.starts_with(dir) && p.ends_with(".xml")).count();
+            assert_eq!(count, expected, "{dir}");
+        }
+        assert_export_clean(&merged, "layout tag mapping");
+    }
+}

@@ -10,20 +10,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Names = BTreeMap<String, String>;
 type Leaf<'a> = (bool, String, String, &'a [u8]);
-type Design<'a> = Vec<(&'a str, String, &'a [u8])>;
+// Compare relationship targets by content. Filenames, layout numbers and
+// the order of relationship records are local to an individual package.
+type Dependencies<'a> = Vec<(String, String, String, &'a [u8])>;
+type Layout<'a> = (String, &'a [u8], Dependencies<'a>);
+type Design<'a> = (String, Vec<u8>, Dependencies<'a>, Vec<Layout<'a>>);
 
 #[derive(Default)]
 pub(super) struct Parts<'a> {
     leaves: BTreeMap<Leaf<'a>, String>,
-    designs: BTreeMap<Design<'a>, Names>,
+    designs: BTreeMap<Design<'a>, Vec<String>>,
 }
 
 fn leaf(name: &str) -> bool {
     name.starts_with("ppt/media/") || name.starts_with("ppt/theme/")
-}
-
-fn design_part(name: &str) -> bool {
-    is_master_part(name) || (name.starts_with("ppt/slideLayouts/") && name.ends_with(".xml"))
 }
 
 impl<'a> Parts<'a> {
@@ -33,12 +33,14 @@ impl<'a> Parts<'a> {
     pub(super) fn theme_family(&self, pkg: &'a Package) -> Option<String> {
         let types = ContentTypes::parse(pkg.parts.get(CONTENT_TYPES)?);
         let mut family = None;
-        for (name, data) in pkg
-            .parts
-            .iter()
-            .filter(|(name, _)| name.starts_with("ppt/theme/"))
-        {
-            if name.ends_with(".rels") || pkg.parts.contains_key(&rels_path(name)) {
+        // Notes and handout themes do not determine the slide family.
+        for master in pkg.parts.keys().filter(|name| is_master_part(name)) {
+            let edges = edges(pkg, master)?;
+            let theme = edges.iter().find(|r| r.ty.ends_with("/theme"))?;
+            let path = resolve_target(master, &theme.target);
+            let name = path.as_str();
+            let data = pkg.parts.get(name)?;
+            if pkg.parts.contains_key(&rels_path(name)) {
                 return None;
             }
             let key = (
@@ -92,101 +94,144 @@ impl<'a> Parts<'a> {
             }
         }
 
-        if let Some(key) = design_key(pkg, presentation, rels, &types) {
-            if let Some(previous) = self.designs.get(&key) {
-                // Mixed or nested families may share only some dependencies.
-                // Keep them independent if their gate identities disagree.
-                if previous.iter().any(|(name, target)| {
-                    map.get(name)
-                        .is_none_or(|current| family_of(current) != family_of(target))
-                }) {
-                    return (map, reused);
-                }
-                for (name, output) in previous {
-                    map.insert(name.clone(), output.clone());
-                    reused.insert(name.clone());
-                }
-            } else {
-                let names = map
+        if let Some(list) = presentation.find(Local("sldMasterIdLst")) {
+            for entry in list.children(Local("sldMasterId")) {
+                let Some(r) = rels.iter().find(|r| {
+                    Some(r.id.as_str()) == entry.attr_local("r:id")
+                        && !r.external
+                        && r.ty.ends_with("/slideMaster")
+                }) else {
+                    continue;
+                };
+                let master = resolve_target(PRESENTATION, &r.target);
+                let Some((key, names)) = design_key(pkg, &master, &types) else {
+                    continue;
+                };
+                let Some(outputs) = names
                     .iter()
-                    .filter(|(name, _)| {
-                        design_part(name)
-                            || (name.ends_with(".rels")
-                                && design_part(&super::described_part(name)))
-                    })
-                    .map(|(a, b)| (a.clone(), b.clone()))
-                    .collect();
-                self.designs.insert(key, names);
+                    .map(|n| map.get(n).cloned())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                let previous = self.designs.entry(key).or_insert_with(|| outputs.clone());
+                if previous == &outputs
+                    || previous
+                        .iter()
+                        .zip(&outputs)
+                        .any(|(a, b)| family_of(a) != family_of(b))
+                {
+                    continue;
+                }
+                for (name, target) in names.into_iter().zip(previous.iter()) {
+                    if map.get(&name) == Some(target) {
+                        continue;
+                    }
+                    reused.insert(rels_path(&name));
+                    reused.insert(name.clone());
+                    map.insert(name, target.clone());
+                }
             }
         }
         (map, reused)
     }
 }
 
-/// Compare complete families, including cyclic master/layout relationships.
-/// Unknown edges (charts, embedded objects, external links, etc.) force the
-/// original independent import. Never infer equivalence from filenames alone.
-fn design_key<'a>(
+fn edges(pkg: &Package, name: &str) -> Option<Vec<Rel>> {
+    let sidecar = rels_path(name);
+    let xml = std::str::from_utf8(pkg.parts.get(&sidecar)?).ok()?;
+    let root = parse_xml(xml, &sidecar).ok()?;
+    let rels = parse_rels(xml);
+    (rels.len() == root.elements().count() && !rels.iter().any(|r| r.external)).then_some(rels)
+}
+
+// Only closed, known leaf dependencies may be shared. In particular, WPS
+// stores metadata in ppt/tags; differing tag values must stay independent.
+fn dependencies<'a>(
     pkg: &'a Package,
-    presentation: &El,
+    owner: &str,
     rels: &[Rel],
     types: &ContentTypes,
-) -> Option<Design<'a>> {
-    let mut registered = BTreeSet::new();
-    for master in presentation
-        .find(Local("sldMasterIdLst"))?
-        .children(Local("sldMasterId"))
-    {
-        let rid = master.attr_local("r:id")?;
-        let rel = rels
+    tags: &mut Vec<String>,
+) -> Option<Dependencies<'a>> {
+    let mut result = Vec::new();
+    let mut links: Vec<_> = rels.iter().collect();
+    links.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    for r in links {
+        let target = resolve_target(owner, &r.target);
+        if (!leaf(&target) && !(target.starts_with("ppt/tags/") && r.ty.ends_with("/tags")))
+            || target.ends_with(".rels")
+            || pkg.parts.contains_key(&rels_path(&target))
+        {
+            return None;
+        }
+        result.push((
+            r.id.clone(),
+            r.ty.clone(),
+            types.of(&target)?.to_owned(),
+            pkg.parts.get(&target)?.as_slice(),
+        ));
+        if r.ty.ends_with("/tags") {
+            tags.push(target);
+        }
+    }
+    Some(result)
+}
+
+fn design_key<'a>(
+    pkg: &'a Package,
+    master: &str,
+    types: &ContentTypes,
+) -> Option<(Design<'a>, Vec<String>)> {
+    let mut root = parse_xml(&pkg.get_text(master).ok()?, master).ok()?;
+    let list = root.child_mut(Local("sldLayoutIdLst"))?;
+    let mut rels = edges(pkg, master)?;
+    let mut layouts = Vec::new();
+    for item in list.children(Local("sldLayoutId")) {
+        let rid = item.attr_local("r:id")?;
+        let pos = rels
             .iter()
-            .find(|r| r.id == rid && !r.external && r.ty.ends_with("/slideMaster"))?;
-        registered.insert(resolve_target(PRESENTATION, &rel.target));
-    }
-    if registered.is_empty() {
-        return None;
-    }
-    let mut names = BTreeSet::new();
-    for name in pkg.parts.keys().filter(|name| design_part(name)) {
-        if is_master_part(name) && !registered.remove(name) {
+            .position(|r| r.id == rid && r.ty.ends_with("/slideLayout"))?;
+        let path = resolve_target(master, &rels.swap_remove(pos).target);
+        if !path.starts_with("ppt/slideLayouts/") || !path.ends_with(".xml") {
             return None;
         }
-        names.insert(name.as_str());
-        let (sidecar, bytes) = pkg.parts.get_key_value(&rels_path(name))?;
-        names.insert(sidecar.as_str());
-        let xml = std::str::from_utf8(bytes).ok()?;
-        let root = parse_xml(xml, sidecar).ok()?;
-        let edges = parse_rels(xml);
-        if edges.len() != root.elements().count() {
+        let mut links = edges(pkg, &path)?;
+        let parent = links.iter().position(|r| r.ty.ends_with("/slideMaster"))?;
+        if resolve_target(&path, &links.swap_remove(parent).target) != master {
             return None;
         }
-        for edge in edges {
-            if edge.external {
-                return None;
-            }
-            let target = resolve_target(name, &edge.target);
-            let (part, _) = pkg.parts.get_key_value(&target)?;
-            if !design_part(part)
-                && (!leaf(part)
-                    || part.ends_with(".rels")
-                    || pkg.parts.contains_key(&rels_path(part)))
-            {
-                return None;
-            }
-            names.insert(part.as_str());
-        }
+        let mut tags = Vec::new();
+        let key = (
+            types.of(&path)?.to_owned(),
+            pkg.parts.get(&path)?.as_slice(),
+            dependencies(pkg, &path, &links, types, &mut tags)?,
+        );
+        layouts.push((key, (path, tags)));
     }
-    if !registered.is_empty() {
+    if layouts.is_empty() || rels.iter().filter(|r| r.ty.ends_with("/theme")).count() != 1 {
         return None;
     }
-    names
-        .into_iter()
-        .map(|name| {
-            Some((
-                name,
-                types.of(name)?.to_owned(),
-                pkg.parts.get(name)?.as_slice(),
-            ))
-        })
-        .collect()
+    // The list is represented by the actual layout XML and its resolved
+    // assets below. Export assigns globally unique numeric IDs afterwards.
+    list.children.clear();
+    layouts.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut names = vec![master.to_owned()];
+    let mut tags = Vec::new();
+    let mut keys = Vec::with_capacity(layouts.len());
+    for (key, (path, metadata)) in layouts {
+        keys.push(key);
+        names.push(path);
+        tags.extend(metadata);
+    }
+    let key = (
+        types.of(master)?.to_owned(),
+        super::serialize_xml(&root),
+        dependencies(pkg, master, &rels, types, &mut tags)?,
+        keys,
+    );
+    // Map metadata alongside the layouts: their original relationship
+    // tables are skipped, so importing extra tags would create orphans.
+    names.extend(tags);
+    Some((key, names))
 }
