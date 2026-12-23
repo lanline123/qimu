@@ -641,6 +641,11 @@ impl App {
         let (cover, cover_fb) =
             local_row_cover(e, &self.pref_lang()).unwrap_or_default();
         let lid = s(e, "id");
+        let shortcut = e["release_shortcut"].as_bool().unwrap_or(false);
+        let mut title = self.obj_name(e, "title", None);
+        if shortcut {
+            title = format!("↗ {title} · {}", s(e, "release_tag"));
+        }
         let selected = selection_contains(
             &self.showroom.selected_card,
             &self.showroom.multi,
@@ -649,7 +654,7 @@ impl App {
         let cover_rect = self.showroom_card(
             ui,
             width,
-            &self.obj_name(e, "title", None),
+            &title,
             &cover,
             &lid,
             None,
@@ -849,42 +854,52 @@ impl App {
             CardMenuNode::item(0, tr("打开详情")),
             CardMenuNode::item(1, tr("开始演示")),
         ];
-        nodes.extend(six_ability_nodes(
-            100,
-            SixAbility::new(
-                Some(true),
-                Some(true),
-                // Paste lands only in 我的： in the 全部
-                // zone this same card's paste seat greys
-                // (the dispatch face there is ShowroomOther).
-                Some(
-                    self.showroom.zone == "library"
-                        && self.clip_paste_compatible(
-                            crate::page_ref_state::PasteFace::ShowroomMine,
-                        ),
-                ),
-                Some(true),
-            ),
-        ));
-        if self.showroom.zone == "library" {
-            nodes.extend(seam_menu_nodes(
-                10,
-                self.clip_paste_compatible(
-                    crate::page_ref_state::PasteFace::ShowroomMine,
+        if shortcut {
+            nodes.push(CardMenuNode::item(40, tr("历史版本")));
+            nodes.push(CardMenuNode::item(45, tr("删除快捷方式")));
+        } else {
+            nodes.extend(six_ability_nodes(
+                100,
+                SixAbility::new(
+                    Some(true),
+                    Some(true),
+                    // Paste lands only in 我的： in the 全部
+                    // zone this same card's paste seat greys
+                    // (the dispatch face there is ShowroomOther).
+                    Some(
+                        self.showroom.zone == "library"
+                            && self.clip_paste_compatible(
+                                crate::page_ref_state::PasteFace::ShowroomMine,
+                            ),
+                    ),
+                    Some(true),
                 ),
             ));
-        }
-        if self.org_online() {
-            nodes.push(CardMenuNode::item(3, tr("撤回分享")));
-        }
-        if !s(e,"release_number").is_empty(){
-            nodes.push(CardMenuNode::item(40,tr("历史版本")));
-            nodes.push(CardMenuNode::item(41,tr("选择封面页面")));
-            nodes.push(CardMenuNode::item(42,tr("上传封面图片")));
-            nodes.push(CardMenuNode::item(43,tr("恢复默认封面")));
-            nodes.push(CardMenuNode::item(44,tr("恢复默认名称")));
+            if self.showroom.zone == "library" {
+                nodes.extend(seam_menu_nodes(
+                    10,
+                    self.clip_paste_compatible(
+                        crate::page_ref_state::PasteFace::ShowroomMine,
+                    ),
+                ));
+            }
+            if self.org_online() {
+                nodes.push(CardMenuNode::item(3, tr("撤回分享")));
+            }
+            if !s(e,"release_number").is_empty(){
+                nodes.push(CardMenuNode::item(40,tr("历史版本")));
+                nodes.push(CardMenuNode::item(41,tr("选择封面页面")));
+                nodes.push(CardMenuNode::item(42,tr("上传封面图片")));
+                nodes.push(CardMenuNode::item(43,tr("恢复默认封面")));
+                nodes.push(CardMenuNode::item(44,tr("恢复默认名称")));
+            }
         }
         match card_context_menu(&signals.response, 160.0, &nodes) {
+            Some(45) => {
+                self.showroom.selected_card = Some(lid.clone());
+                self.showroom.multi.clear();
+                self.delete_showroom_card(&lid);
+            }
             Some(40)=>self.open_release_history(&lid),
             Some(41)=>self.pick_release_cover(e),
             Some(42)=>self.upload_release_cover(&lid),

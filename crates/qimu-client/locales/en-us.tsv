@@ -2185,3 +2185,9 @@
 	上传封面图片	Upload cover image
 	恢复默认封面	Restore default cover
 	同时恢复未手动调整的原有锁定关系	Also restore the original locks that were not manually adjusted
+	发送到	Send to
+	演示页面	Presentations
+	已在本地演示中创建快捷方式	Shortcut added to local presentations
+	该版本的快捷方式已存在	A shortcut to this version already exists
+	删除快捷方式	Delete shortcut
+	已删除快捷方式，历史版本已保留	Shortcut removed. The historical version is unchanged.

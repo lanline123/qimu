@@ -549,6 +549,13 @@ fn install_transaction(conn: &Connection, migrate: bool) -> rusqlite::Result<()>
             release_id TEXT NOT NULL REFERENCES module_index_release_tags(id) ON DELETE RESTRICT,
             PRIMARY KEY(showroom_id,release_id)
          );
+         CREATE TABLE IF NOT EXISTS showroom_release_shortcuts (
+            showroom_id TEXT NOT NULL,
+            release_id TEXT NOT NULL,
+            PRIMARY KEY(showroom_id,release_id),
+            FOREIGN KEY(showroom_id,release_id)
+                REFERENCES showroom_releases(showroom_id,release_id) ON DELETE CASCADE
+         );
          CREATE INDEX IF NOT EXISTS showroom_release_owners ON showroom_releases(release_id);
          CREATE TABLE IF NOT EXISTS module_index_merge_parents (
             commit_id TEXT PRIMARY KEY REFERENCES module_index_commits(id) ON DELETE CASCADE,

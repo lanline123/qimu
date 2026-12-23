@@ -1713,6 +1713,13 @@ impl Store {
         let object_id: &str = if kind == "showroom" {
             match object_id.split_once('@') {
                 Some((show, release)) => {
+                    if self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM showroom_release_shortcuts
+                         WHERE showroom_id=?1 AND release_id=?2)",
+                        params![show, release], |r| r.get::<_, bool>(0),
+                    ).map_err(db_err)? {
+                        return Err("请从演示页面删除快捷方式".into());
+                    }
                     if self.get_showroom_release(show, release)?.is_none() {
                         return Err("演示条目不存在".into());
                     }

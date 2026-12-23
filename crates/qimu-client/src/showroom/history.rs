@@ -176,6 +176,12 @@ impl App {
                                     open = Some((*row).clone());
                                     ui.close()
                                 }
+                                ui.menu_button(tr("发送到"), |ui| {
+                                    if ui.button(tr("演示页面")).clicked() {
+                                        action = Some(("shortcut", release.clone(), String::new()));
+                                        ui.close();
+                                    }
+                                });
                                 if ui.button(tr("重命名")).clicked() {
                                     page.rename = Some((release.clone(), title.clone()));
                                     ui.close()
@@ -251,10 +257,12 @@ impl App {
             }
         }
         if let Some((op, id, name)) = action {
+            let mut shortcut_added = None;
             let result = (|| -> Result<Option<String>, String> {
                 let local = self.local.as_ref().ok_or_else(|| tr("本地库未打开").to_string())?;
                 let store = local.store.lock().unwrap();
                 match op {
+                    "shortcut" => shortcut_added = Some(store.add_release_shortcut(&page.show, &id)?),
                     "重命名" => store.rename_release_tag(&id, &name)?,
                     "删除" => store.remove_showroom_release(&page.show, &id)?,
                     "设为默认版本" => {
@@ -281,6 +289,15 @@ impl App {
             match result {
                 Ok(index) => {
                     self.refresh_local();
+                    if let Some(added) = shortcut_added {
+                        self.msg = if added {
+                            tr("已在本地演示中创建快捷方式")
+                        } else {
+                            tr("该版本的快捷方式已存在")
+                        }.into();
+                        self.showroom.releases = Some(page);
+                        return;
+                    }
                     if let Some(index) = index {
                         self.navigate_to(Page::Index);
                         self.canonical_action_select_index(index);
@@ -312,6 +329,7 @@ impl App {
 
 impl App {
     pub(crate) fn open_release_history(&mut self, id: &str) {
+        let id = id.split('@').next().unwrap_or_default();
         match self.load_releases(id) {
             Ok(page) => {
                 self.showroom.selected_card = None;

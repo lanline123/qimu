@@ -571,6 +571,42 @@ impl Store {
     }
 }
 impl Store {
+    /// Local wall only. A shortcut owns neither a release nor a presentation.
+    pub fn add_release_shortcut(&self, show: &str, release: &str) -> Result<bool, String> {
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        self.get_showroom_release(show, release)?.ok_or("演示版本不存在")?;
+        let added = tx.execute(
+            "INSERT INTO showroom_release_shortcuts(showroom_id,release_id)
+             VALUES(?1,?2) ON CONFLICT DO NOTHING",
+            params![show, release],
+        ).map_err(db)?;
+        tx.commit().map_err(db)?;
+        Ok(added != 0)
+    }
+
+    pub fn remove_release_shortcut(&self, id: &str) -> Result<(), String> {
+        let (show, release) = id.split_once('@').ok_or("快捷方式不存在")?;
+        let count = self.conn.execute(
+            "DELETE FROM showroom_release_shortcuts WHERE showroom_id=?1 AND release_id=?2",
+            params![show, release],
+        ).map_err(db)?;
+        if count == 0 {
+            return Err("快捷方式不存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn release_shortcuts(&self) -> Result<Vec<(String, String, String)>, String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.showroom_id,s.release_id,t.commit_id
+             FROM showroom_release_shortcuts s
+             JOIN module_index_release_tags t ON t.id=s.release_id
+             ORDER BY s.rowid DESC",
+        ).map_err(db)?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db)?;
+        rows.collect::<Result<_,_>>().map_err(db)
+    }
+
     pub fn local_release_labels(
         &self,
     ) -> Result<std::collections::HashMap<String, (String, String)>, String> {
@@ -578,7 +614,8 @@ impl Store {
             .conn
             .prepare(
                 "SELECT t.id,printf('v%d.%d.%d',major,minor,patch),tag
-            FROM showroom s JOIN module_index_release_tags t ON s.canon_index_id=t.id",
+            FROM module_index_release_tags t WHERE t.id IN
+            (SELECT canon_index_id FROM showroom UNION SELECT release_id FROM showroom_release_shortcuts)",
             )
             .map_err(db)?;
         let map = stmt

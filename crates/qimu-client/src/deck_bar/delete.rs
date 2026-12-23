@@ -1352,7 +1352,7 @@ impl App {
                     // show must not resurface over the wall
                     // with rows whose every action now fails.
                     let base = t.id.split('@').next().unwrap_or(&t.id);
-                    if self
+                    if !t.id.contains('@') && self
                         .showroom
                         .releases
                         .as_ref()
@@ -1402,9 +1402,14 @@ impl App {
             .filter(|t| published_down_set.contains(t.id.as_str()))
             .copied()
             .collect();
+        let shortcuts = succeeded.iter()
+            .filter(|t| t.kind == "showroom" && t.id.contains('@')).count();
         let trash_succeeded =
-            succeeded.len() - org_succeeded.len() - down_succeeded.len();
+            succeeded.len() - org_succeeded.len() - down_succeeded.len() - shortcuts;
         let mut lines: Vec<String> = Vec::new();
+        if shortcuts > 0 {
+            lines.push(tr("已删除快捷方式，历史版本已保留").to_owned());
+        }
         if trash_succeeded == 1 && failures.is_empty() {
             lines.push("已移入回收站，可随时恢复".to_string());
         } else if trash_succeeded > 0 && failures.is_empty() {

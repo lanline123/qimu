@@ -388,6 +388,18 @@ impl LocalStore {
     pub fn list_local_showroom(&self, present: Option<&str>) -> Vec<Value> {
         let store = self.store.lock().unwrap();
         let items = store.list_showroom(None).unwrap_or_default();
+        // Resolve against the visible originals so trash and restore apply
+        // to all shortcuts without creating any additional showroom rows.
+        let originals: std::collections::HashMap<_, _> =
+            items.iter().map(|item| (item.id.as_str(), item)).collect();
+        let shortcuts: Vec<_> = store.release_shortcuts().unwrap_or_default().into_iter()
+            .filter_map(|(show, release, commit)| {
+                let mut item = (*originals.get(show.as_str())?).clone();
+                item.id = format!("{show}@{release}");
+                item.canon_index_id = Some(release);
+                item.canon_commit_id = Some(commit);
+                Some(item)
+            }).collect();
         let submitter_names: std::collections::HashMap<String, String> = store
             .list_users()
             .map(|us| us.into_iter().map(|u| (u.id, u.display_name)).collect())
@@ -401,9 +413,18 @@ impl LocalStore {
             .unwrap_or_default();
         items
             .into_iter()
+            .chain(shortcuts)
             .map(|item| {
                 let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
-                value = payload_with_name_map(name_maps.get(&item.id), value);
+                let source = if let Some((show, release)) = item.id.split_once('@') {
+                    value["showroom_id"] = json!(show);
+                    value["release_id"] = json!(release);
+                    value["release_shortcut"] = json!(true);
+                    show
+                } else {
+                    &item.id
+                };
+                value = payload_with_name_map(name_maps.get(source), value);
                 value["submitted_by_id"] = json!(item.submitted_by.clone());
                 if let Some(name) = submitter_names.get(&item.submitted_by) {
                     value["submitted_by"] = json!(name);

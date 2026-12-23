@@ -40,6 +40,17 @@ impl App {
         let mut published_down: Vec<String> = Vec::new();
         let mut any_ok = false;
         for t in targets {
+            // Never send a shortcut (even a stale one) to the showroom
+            // trash route: that route resolves a history id to its owner.
+            if t.kind == "showroom" && t.id.contains('@') {
+                let result = self.local.as_ref().ok_or_else(|| tr("本地库未打开").to_owned())
+                    .and_then(|local| local.store.lock().unwrap().remove_release_shortcut(&t.id));
+                match result {
+                    Ok(()) => self.set_library_item_folder(&t.id, ""),
+                    Err(e) => failures.push((t.clone(), e)),
+                }
+                continue;
+            }
             // A server deck (user ruling 2026-12-15,
             // fifth item): first ask the server's
             // takedown door — it admits an admin of the

@@ -951,3 +951,36 @@ fn purging_show_with_live_index_keeps_commit_and_cleans_shares() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn release_shortcut_tracks_one_release_without_owning_it() {
+    let (root, mut s, index, first) = seed("release-shortcut");
+    let show = s.publish_local_release(&index, "main", &first, "tester").unwrap();
+    let tag = s.showroom_release_history(&show).unwrap().remove(0);
+    let id = format!("{show}@{}", tag.id);
+    assert!(s.add_release_shortcut(&show, &tag.id).unwrap());
+    assert!(!s.add_release_shortcut(&show, &tag.id).unwrap());
+    let entries = s.read_module_index_entries(&first).unwrap();
+    let next = s.commit_module_index_entries(&index, "main", "tester", "next", &entries).unwrap();
+    s.publish_local_release(&index, "main", &next, "tester").unwrap();
+    s.rename_release_tag(&tag.id, "启动版").unwrap();
+    drop(s);
+    let s = Store::open(&root).unwrap();
+    assert_eq!(s.release_shortcuts().unwrap(), vec![(show.clone(), tag.id.clone(), first.clone())]);
+    assert_eq!(s.local_release_labels().unwrap()[&tag.id].1, "启动版");
+    assert_eq!(s.get_showroom(&id).unwrap().unwrap().canon_commit_id, Some(first));
+    assert_eq!(s.get_showroom(&show).unwrap().unwrap().canon_commit_id, Some(next));
+    assert!(s.trash_add("showroom", &id, "", "", "tester").is_err());
+    s.remove_release_shortcut(&id).unwrap();
+    assert!(s.remove_release_shortcut(&id).is_err());
+    assert_eq!(s.showroom_release_history(&show).unwrap().len(), 2);
+    assert!(s.get_showroom(&id).unwrap().is_some());
+    assert!(s.add_release_shortcut(&show, &tag.id).unwrap());
+    let bin = s.trash_add("showroom", &show, "", "", "tester").unwrap();
+    assert!(s.get_showroom(&id).unwrap().is_none());
+    s.trash_restore(&bin.id).unwrap();
+    assert!(s.get_showroom(&id).unwrap().is_some());
+    s.remove_showroom_release(&show, &tag.id).unwrap();
+    assert!(s.release_shortcuts().unwrap().is_empty());
+    assert!(s.add_release_shortcut(&show, &tag.id).is_err());
+}
