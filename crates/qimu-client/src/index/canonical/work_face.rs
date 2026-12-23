@@ -731,50 +731,106 @@ impl App {
                             target
                         }
                     };
-                    // The entry card itself floats: its
-                    // resolved version's cover, title and
-                    // tags, at standard-card width — the
-                    // entry card's own wide form would
-                    // paint its cover slot across the whole
-                    // list width. Grip scales with the rect.
+                    // The entry card itself floats, in its
+                    // own form (user report 2026-12-23: a
+                    // long-press turned the entry card into
+                    // a standard card — paint_drag_float's
+                    // StdCard face at 320 wide is another
+                    // card's clothes). The float renders the
+                    // very same canonical_entry_card_ui at
+                    // the press size, faded to the shared
+                    // float opacity, over the shared shadow;
+                    // its seats write into a dummy action
+                    // vec and their clicks stay gated by
+                    // entry_drag_armed, so the float is
+                    // paint-only. Resting style = drag style.
                     let clip = ui.clip_rect();
                     if clip.contains(pos) {
-                        let card = cards.get(press.pos);
-                        let face = drag_float_face(
-                            press.title.clone(),
-                            card.map(|c| c.resolved_version_id.clone())
-                                .unwrap_or_default(),
-                            0,
-                            None,
-                            None,
-                            CardTags {
-                                draft: card
-                                    .is_some_and(|c| c.version_number.is_empty()),
-                                pages: card
-                                    .map(|c| c.page_count as i64)
-                                    .filter(|n| *n > 0),
-                                language: card.filter(|c| c.missing_translation)
-                                    .map(|c| c.landed_language.clone()).unwrap_or_default(),
-                                missing: card.is_some_and(|c| c.missing_translation),
-                                ..Default::default()
-                            },
-                        );
-                        let width = press.size.x.min(320.0);
-                        let size = egui::vec2(
-                            width,
-                            card_height(width),
-                        );
-                        let grab = egui::vec2(
-                            press.grab.x * size.x / press.size.x.max(1.0),
-                            press.grab.y * size.y / press.size.y.max(1.0),
-                        );
-                        let rect = drag_ghost_rect(pos, grab, size, clip);
-                        self.paint_drag_float(
-                            ui,
-                            rect,
-                            &face,
-                            press.positions.len(),
-                        );
+                        let rect = drag_ghost_rect(pos, press.grab, press.size, clip);
+                        let painter = ui.painter();
+                        for (dy, alpha) in [(10.0, 0.10), (6.0, 0.12), (3.0, 0.14)] {
+                            painter.rect_filled(
+                                rect.translate(egui::vec2(0.0, dy)),
+                                CARD_RADIUS as f32,
+                                faded(egui::Color32::BLACK, alpha),
+                            );
+                        }
+                        if press.positions.len() > 1 {
+                            for i in (1..=press.positions.len().saturating_sub(1).min(2)).rev() {
+                                let off = 4.0 * i as f32;
+                                let behind = rect.translate(egui::vec2(off, -off));
+                                painter.rect_filled(
+                                    behind,
+                                    CARD_RADIUS as f32,
+                                    faded(palette_color(CARD_BG), DRAG_FLOAT_OPACITY * 0.55),
+                                );
+                                painter.rect_stroke(
+                                    behind,
+                                    CARD_RADIUS as f32,
+                                    egui::Stroke::new(
+                                        CARD_STROKE_W,
+                                        faded(palette_color(CARD_BORDER), DRAG_FLOAT_OPACITY),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                        if let Some(card) = cards.get(press.pos) {
+                            let mut dummy: Vec<CanonicalAction> = Vec::new();
+                            let inner_w = (press.size.x - 27.0).max(0.0);
+                            ui.scope_builder(
+                                egui::UiBuilder::new().max_rect(rect),
+                                |ui| {
+                                    ui.set_opacity(DRAG_FLOAT_OPACITY);
+                                    self.canonical_entry_card_ui(
+                                        ui,
+                                        press.pos,
+                                        card,
+                                        &stored_entries,
+                                        inner_w,
+                                        true,
+                                        &mut dummy,
+                                    );
+                                },
+                            );
+                            // The resting selection / active
+                            // frame rides the float too.
+                            let entry_id = canonical_entry_id(&card.stored);
+                            let framed = selection_contains(
+                                &self.index.canonical_entry_anchor,
+                                &self.index.canonical_entry_multi,
+                                &entry_id,
+                            ) || matches!(
+                                self.page_ref.target.current(),
+                                crate::page_ref_state::ActivationTarget::Card(c)
+                                    if c.reference_id == entry_id
+                            );
+                            if framed {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    6.0,
+                                    egui::Stroke::new(
+                                        1.5,
+                                        faded(ACCENT, DRAG_FLOAT_OPACITY),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                        if press.positions.len() > 1 {
+                            let center = rect.right_top() + egui::vec2(-2.0, -2.0);
+                            let radius = if press.positions.len() < 10 { 11.0 } else { 13.0 };
+                            let painter = ui.painter();
+                            painter.circle_filled(center, radius, ACCENT);
+                            let font =
+                                egui::FontId::new(11.5, egui::FontFamily::Proportional);
+                            let g = painter.layout_no_wrap(
+                                press.positions.len().to_string(),
+                                font,
+                                egui::Color32::WHITE,
+                            );
+                            painter.galley(center - g.size() / 2.0, g, egui::Color32::WHITE);
+                        }
                     }
                     if ui.input(|i| i.pointer.any_released()) {
                         dragfloat_clear(ui, &entry_active_key);
@@ -904,20 +960,20 @@ impl App {
                     tr("{pos} · {name}  已删除"),
                     &[("pos", &(pos + 1).to_string()), ("name", name.as_str())])).weak().strong());
                 ui.small(tr("保留原位置，放映时可跳过此模块。"));
-                ui.add_enabled_ui(!entry_drag_armed, |ui| {
+                ui.add_enabled_ui(true, |ui| { // style holds while armed; clicks gated below
                     ui.horizontal(|ui| {
                         let restore = ui.add_enabled(restorable, egui::Button::new(
                             if restorable { tr("恢复模块") } else { tr("已彻底删除") }));
                         blocked.push(restore.rect);
-                        if restore.clicked() { self.restore_missing_module(&card.module_id); }
+                        if restore.clicked() && !entry_drag_armed { self.restore_missing_module(&card.module_id); }
                         let replace = ui.button(tr("替换模块"));
                         blocked.push(replace.rect);
-                        if replace.clicked() {
+                        if replace.clicked() && !entry_drag_armed {
                             actions.push(CanonicalAction::OpenReplace(canonical_entry_id(&card.stored)));
                         }
                         let remove = ui.button(tr("移除引用"));
                         blocked.push(remove.rect);
-                        if remove.clicked() { actions.push(CanonicalAction::DeleteEntry(pos)); }
+                        if remove.clicked() && !entry_drag_armed { actions.push(CanonicalAction::DeleteEntry(pos)); }
                     });
                 });
             });
@@ -1031,9 +1087,9 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.strong(tr("自定义页序"));
                                     if editable {
-                                        let reset = ui.add_enabled(!entry_drag_armed, egui::Button::new(tr("恢复模块原序")).small());
+                                        let reset = ui.add_enabled(true, egui::Button::new(tr("恢复模块原序")).small());
                                         blocked_rects.push(reset.rect);
-                                        if reset.clicked() {
+                                        if reset.clicked() && !entry_drag_armed {
                                             if let Some(actions) = actions.as_deref_mut() {
                                                 actions.push(CanonicalAction::SetPageOrder {
                                                     entry_id: entry_id.clone(), version_id: version_id.into(),
@@ -1086,12 +1142,11 @@ impl App {
                                                             (tr("前移"), at.checked_sub(1)),
                                                             (tr("后移"), (at + 1 < page_count).then_some(at + 1)),
                                                         ] {
-                                                            let button = ui.add_enabled(
-                                                                !entry_drag_armed && dest.is_some(),
+                                                            let button = ui.add_enabled(dest.is_some(),
                                                                 egui::Button::new(label).small(),
                                                             ).on_hover_text(tr("只调整此索引的页序"));
                                                             blocked_rects.push(button.rect);
-                                                            if button.clicked() {
+                                                            if button.clicked() && !entry_drag_armed {
                                                                 if let (Some(to), Some(actions)) = (dest, actions.as_deref_mut()) {
                                                                     let mut order = tile_pages.clone();
                                                                     order.swap(at, to);
@@ -1226,8 +1281,7 @@ impl App {
                                         |ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
                                             let delete_resp = ui
-                                                .add_enabled(
-                                                    !entry_drag_armed,
+                                                .add_enabled(true,
                                                     egui::Button::new(
                                                         egui::RichText::new("删除")
                                                             .size(11.5)
@@ -1236,19 +1290,18 @@ impl App {
                                                 )
                                                 .on_hover_text("从这个索引移除这个条目（模块保留）");
                                             blocked_rects.push(delete_resp.rect);
-                                            if delete_resp.clicked() {
+                                            if delete_resp.clicked() && !entry_drag_armed {
                                                 if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::DeleteEntry(pos)); }
                                             }
                                             let maint_resp = ui
-                                                .add_enabled(
-                                                    !entry_drag_armed && !module_id.is_empty(),
+                                                .add_enabled(!module_id.is_empty(),
                                                     egui::Button::new(
                                                         egui::RichText::new(tr("模块更换")).size(11.5),
                                                     ),
                                                 )
                                                 .on_hover_text("到选页页为这个条目更换引用的模块");
                                             blocked_rects.push(maint_resp.rect);
-                                            if maint_resp.clicked() {
+                                            if maint_resp.clicked() && !entry_drag_armed {
                                                 if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::OpenReplace(
                                                     entry_id.clone(),
                                                 )); }
@@ -1273,8 +1326,7 @@ impl App {
                                             // check; the core slot
                                             // check stays final).
                                             let toggle_resp = if is_latest {
-                                                ui.add_enabled(
-                                                    !entry_drag_armed && toggle_block.is_none(),
+                                                ui.add_enabled(toggle_block.is_none(),
                                                     egui::Button::new(
                                                         egui::RichText::new(tr("保持最新"))
                                                             .size(11.5)
@@ -1285,8 +1337,7 @@ impl App {
                                                 )
                                                 .on_hover_text("锁定当前版本")
                                             } else {
-                                                ui.add_enabled(
-                                                    !entry_drag_armed && toggle_block.is_none(),
+                                                ui.add_enabled(toggle_block.is_none(),
                                                     egui::Button::new(
                                                         egui::RichText::new(tr("保持最新")).size(11.5),
                                                     ),
@@ -1299,12 +1350,11 @@ impl App {
                                                 None => toggle_resp,
                                             };
                                             blocked_rects.push(toggle_resp.rect);
-                                            if toggle_resp.clicked() {
+                                            if toggle_resp.clicked() && !entry_drag_armed {
                                                 if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::TogglePolicy(pos)); }
                                             }
                                             let version_resp = ui
-                                                .add_enabled(
-                                                    !entry_drag_armed,
+                                                .add_enabled(true,
                                                     egui::Button::new(
                                                         egui::RichText::new(tr("更换版本"))
                                                             .size(11.5)
@@ -1315,25 +1365,23 @@ impl App {
                                                     "到该模块的版本管理选择版本，确认后切换这个条目引用的版本",
                                                 ));
                                             blocked_rects.push(version_resp.rect);
-                                            if version_resp.clicked() {
+                                            if version_resp.clicked() && !entry_drag_armed {
                                                 if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::OpenVersion(
                                                     entry_id.clone(),
                                                 )); }
                                             }
-                                            let down_resp = ui.add_enabled(
-                                                !entry_drag_armed,
+                                            let down_resp = ui.add_enabled(true,
                                                 egui::Button::new(egui::RichText::new("↓").size(11.5)),
                                             );
                                             blocked_rects.push(down_resp.rect);
-                                            if down_resp.clicked() {
+                                            if down_resp.clicked() && !entry_drag_armed {
                                                 if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::MoveEntry(pos, false)); }
                                             }
-                                            let up_resp = ui.add_enabled(
-                                                !entry_drag_armed,
+                                            let up_resp = ui.add_enabled(true,
                                                 egui::Button::new(egui::RichText::new("↑").size(11.5)),
                                             );
                                             blocked_rects.push(up_resp.rect);
-                                            if up_resp.clicked() {
+                                            if up_resp.clicked() && !entry_drag_armed {
                                                 if let Some(actions) = actions.as_deref_mut() { actions.push(CanonicalAction::MoveEntry(pos, true)); }
                                             }
                                         },
