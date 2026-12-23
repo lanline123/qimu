@@ -330,6 +330,9 @@ impl HostedShow {
 
     /// Input hook, forwarded for parity with the vendor host.
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Stretch-to-fill: pointer positions arrive in viewport
+        // coordinates; the guest hit-tests in its contain-fit frame.
+        self.stage.map_input(&self.app, raw);
         self.app.raw_input_hook(ctx, raw);
     }
 
