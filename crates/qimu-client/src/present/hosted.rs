@@ -181,7 +181,7 @@ impl App {
         // (App::ui reaps a finished show before any start
         // can be issued); this keeps the replacement true
         // at the ownership point.
-        self.close_show_slot();
+        let inherited_fullscreen = self.close_show_slot();
         // Presenter dual-screen arrangement (user ruling
         // 2026-12-01, screen swap): with a second display
         // connected, a Presenter start asks the guest to open
@@ -201,9 +201,16 @@ impl App {
             (false, None)
         };
         let t0 = std::time::Instant::now();
-        let show = match hosted_show::HostedShow::start(title, bytes, mode, from, None, presenter_pos) {
+        let mut show = match hosted_show::HostedShow::start(title, bytes, mode, from, None, presenter_pos) {
             Ok(show) => show,
             Err(e) => {
+                // No successor to inherit the replaced show's
+                // fullscreen entry: restore the window here.
+                if inherited_fullscreen {
+                    if let Some(ctx) = &self.egui_ctx {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
+                }
                 return Err(e);
             }
         };
@@ -213,7 +220,9 @@ impl App {
             bytes.len(),
             t0.elapsed().as_millis()
         ));
-        if let Some(ctx) = &self.egui_ctx {
+        if inherited_fullscreen {
+            show.inherit_fullscreen();
+        } else if let Some(ctx) = &self.egui_ctx {
             show.request_fullscreen(ctx);
         }
         let d = show.damage;
@@ -281,7 +290,7 @@ impl App {
         // road's start (see start_hosted_show) — after the
         // build, so a build failure leaves an occupied
         // slot untouched.
-        self.close_show_slot();
+        let inherited_fullscreen = self.close_show_slot();
         let (arranged, presenter_pos) = if matches!(mode, DcMode::Presenter) {
             match self.presenter_arrange_screens() {
                 Some(pos) => (true, Some(pos)),
@@ -300,15 +309,19 @@ impl App {
             presenter_pos,
         ) {
             Ok(show) => show,
-            Err(e) => {
-                return Err(e);
-            }
+            // No restore here: the caller's fallback may still
+            // adopt a show into the fullscreen window, and the
+            // pending landing restores it if none lands.
+            Err(e) => return Err(e),
         };
         show.set_start_preview(from, preview, presented);
-        if !entered_fullscreen {
-            if let Some(ctx) = &self.egui_ctx {
-                show.request_fullscreen(ctx);
-            }
+        if entered_fullscreen || inherited_fullscreen {
+            // The host already sent the enter command; the
+            // guest sends no duplicate (host-owned
+            // fullscreen) and this show owes the exit.
+            show.inherit_fullscreen();
+        } else if let Some(ctx) = &self.egui_ctx {
+            show.request_fullscreen(ctx);
         }
         let d = show.damage;
         self.harvest_preload();

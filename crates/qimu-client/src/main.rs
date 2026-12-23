@@ -2485,6 +2485,10 @@ impl eframe::App for App {
             if h.ui(ui) {
                 self.view_slots.show = Some(h);
             } else {
+                // The host owns fullscreen: restore the window
+                // it entered for this show (the guest sends no
+                // exit of its own).
+                h.exit_fullscreen(ui.ctx());
                 hosted_show::HostedShow::restore_host_ui(ui.ctx());
             }
             return;

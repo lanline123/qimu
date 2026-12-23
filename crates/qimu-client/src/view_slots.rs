@@ -250,11 +250,19 @@ impl App {
     /// finished show before any bar code runs); this is
     /// the discipline that makes the replacement true at
     /// the ownership point regardless of the caller.
-    pub(super) fn close_show_slot(&mut self) {
-        if self.view_slots.show.take().is_some() {
-            if let Some(ctx) = &self.egui_ctx {
-                hosted_show::HostedShow::restore_host_ui(ctx);
+    /// Returns whether the closed show owed the window a
+    /// fullscreen exit: the successor inherits that entry
+    /// (`HostedShow::inherit_fullscreen`) instead of the
+    /// window exiting and re-entering between shows.
+    pub(super) fn close_show_slot(&mut self) -> bool {
+        match self.view_slots.show.take() {
+            Some(show) => {
+                if let Some(ctx) = &self.egui_ctx {
+                    hosted_show::HostedShow::restore_host_ui(ctx);
+                }
+                show.entered_fullscreen()
             }
+            None => false,
         }
     }
 
