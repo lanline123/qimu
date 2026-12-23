@@ -143,7 +143,7 @@ pub struct FileReader {
 impl FileReader {
     /// Statistics only need a length. A split deck already records its
     /// original byte count, so no reassembly or media allocation is needed.
-    pub(crate) fn stored_size(&self) -> Option<u64> {
+    pub fn stored_size(&self) -> Option<u64> {
         if let Some(recipe) = &self.recipe {
             if recipe.objects().all(|hash| self.backend.exists(hash).unwrap_or(false)) {
                 return Some(recipe.size as u64);

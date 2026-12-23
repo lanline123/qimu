@@ -173,7 +173,7 @@ impl App {
         if mode.uses_editor_view() {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
-        let notice = crate::release_ui::check_show(std::iter::once(bytes), None, &|| false)?;
+        let notice = crate::release_ui::check_show(bytes, None, &|| false)?;
         // The show slot (view slots phase 3): a new show
         // closes the old one — tear an occupied slot down
         // with the natural-end teardown before this start
@@ -220,7 +220,7 @@ impl App {
         // A live show owns the window; a standing bar preload
         // for another target must not hold its model (or keep
         // its worker building) through the show.
-        self.show_preload = None;
+        self.harvest_preload();
         self.view_slots.show = Some(show);
         self.msg = Self::show_start_message(mode, title, arranged, &d);
         self.msg.push_str(&notice);
@@ -247,17 +247,21 @@ impl App {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
         let prepared = PreparedShow::build(&mut self.show_models, spec, &|| false)?;
-        self.adopt_prepared_show(title, prepared, mode, from)
+        self.adopt_prepared_show(title, prepared, mode, from).map(|_| ())
     }
 
+    /// Adopt a prepared deck into a fresh guest; returns the
+    /// adopt segment's milliseconds (guest construction +
+    /// document clone + start_show) for the show.start line.
     fn adopt_prepared_show(
         &mut self,
         title: &str,
         prepared: PreparedShow,
         mode: DcMode,
         from: usize,
-    ) -> Result<(), String> {
-        let PreparedShow { doc, build_damage, notice, started, preview } = prepared;
+    ) -> Result<u128, String> {
+        let adopt_started = std::time::Instant::now();
+        let PreparedShow { doc, build_damage, notice, started, preview, timings: _ } = prepared;
         let count = doc.slides.len();
         let from = clamp_start_page(from, count);
         // The show slot (view slots phase 3): a new show
@@ -293,7 +297,7 @@ impl App {
             show.request_fullscreen(ctx);
         }
         let d = show.damage;
-        self.show_preload = None;
+        self.harvest_preload();
         self.view_slots.show = Some(show);
         self.msg = Self::show_start_message(mode, title, arranged, &d);
         self.msg.push_str(&notice);
@@ -303,7 +307,7 @@ impl App {
             count,
             started.elapsed().as_millis()
         ));
-        Ok(())
+        Ok(adopt_started.elapsed().as_millis())
     }
 
     /// Try the direct road for a resolved spec; the doors

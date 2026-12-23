@@ -240,8 +240,49 @@ impl App {
 
 /// Cache only findings, never the deck bytes. Repeated play of the same
 /// slides does not decompress them again for the preflight.
-pub(crate) fn check_show<'a>(
-    parts: impl Iterator<Item = &'a [u8]>,
+///
+/// Two doors, one inner pass (2026-12-23 startup fix): the spec door
+/// keys findings by the page's content hash — the identity the store
+/// already verified — so a cache hit neither reads the package nor
+/// SHA-256s it again (the old key hashed every package on every
+/// launch, before the model cache could answer). The byte door has
+/// no identity but the bytes, so it hashes as before. Bytes load
+/// lazily through `load`, only on a findings-cache miss.
+pub(crate) fn check_show_spec(
+    pages: &[crate::direct_show::SpecPage],
+    personalize: Option<&std::collections::BTreeMap<String, String>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    fn page_loader<'a>(
+        page: &'a crate::direct_show::SpecPage,
+    ) -> impl Fn() -> Result<&'a [u8], String> + 'a {
+        move || page.package()
+    }
+    let loaders: Vec<_> = pages.iter().map(page_loader).collect();
+    check_parts(
+        pages.iter().zip(&loaders).map(|(page, load)| {
+            (Some(page.fp.as_str()), load as &dyn Fn() -> Result<&[u8], String>)
+        }),
+        personalize,
+        cancelled,
+    )
+}
+
+pub(crate) fn check_show(
+    bytes: &[u8],
+    personalize: Option<&std::collections::BTreeMap<String, String>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let load = || Ok(bytes);
+    check_parts(
+        std::iter::once((None, &load as &dyn Fn() -> Result<&[u8], String>)),
+        personalize,
+        cancelled,
+    )
+}
+
+fn check_parts<'a>(
+    parts: impl Iterator<Item = (Option<&'a str>, &'a dyn Fn() -> Result<&'a [u8], String>)>,
     personalize: Option<&std::collections::BTreeMap<String, String>>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
@@ -260,14 +301,21 @@ pub(crate) fn check_show<'a>(
     let cache = CACHE.get_or_init(Default::default);
     let mut names = BTreeSet::new();
     let mut nonempty = false;
-    for (pos, bytes) in parts.enumerate() {
+    for (pos, (identity, load)) in parts.enumerate() {
         nonempty = true;
         if cancelled() { return Err(crate::tr("放映已取消").into()); }
-        let key = (qimu_core::store::sha256_hex(bytes), personalize.is_some());
+        // The identity is the package content hash; only the
+        // byte door (no identity) pays a hash of the bytes,
+        // and only its one assembled deck.
+        let key = match identity {
+            Some(fp) => (fp.to_owned(), personalize.is_some()),
+            None => (qimu_core::store::sha256_hex(load()?), personalize.is_some()),
+        };
         let hit = cache.lock().ok().and_then(|map| map.get(&key).cloned());
         let findings = if let Some(hit) = hit {
             hit
         } else {
+            let bytes = load()?;
             let pkg = Package::load(bytes).map_err(|e| format!("第 {} 项读取失败：{e}", pos + 1))?;
             if slides(&pkg)?.is_empty() { return Err(format!("第 {} 项缺少幻灯片", pos + 1)); }
             if let Some(issue) = integrity_issues(&pkg, IntegrityScope::Structural).into_iter()
@@ -313,11 +361,26 @@ pub(crate) fn check_show<'a>(
     }
     if !nonempty { return Err(crate::tr("没有可放映的页面").into()); }
     if names.is_empty() { return Ok(String::new()); }
+    // The missing-font verdict for a name set is stable for
+    // the process (fonts installed mid-session read on the
+    // next launch); cache it instead of rebuilding a system
+    // font collection on every launch.
+    static FONT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let font_key = names.iter().cloned().collect::<Vec<_>>().join("\0");
+    let font_cache = FONT_CACHE.get_or_init(Default::default);
+    if let Some(hit) = font_cache.lock().ok().and_then(|map| map.get(&font_key).cloned()) {
+        return Ok(hit);
+    }
     let mut fonts = fontique::Collection::new(fontique::CollectionOptions {
         shared: true, system_fonts: true,
     });
     let missing: Vec<_> = names.into_iter().filter(|name| fonts.family_id(name).is_none()).take(5).collect();
-    Ok(if missing.is_empty() { String::new() } else {
+    let notice = if missing.is_empty() { String::new() } else {
         format!(" · 系统未找到以下字体，排版可能变化：{}", missing.join("、"))
-    })
+    };
+    if let Ok(mut map) = font_cache.lock() {
+        if map.len() >= 256 { map.clear(); }
+        map.insert(font_key, notice.clone());
+    }
+    Ok(notice)
 }

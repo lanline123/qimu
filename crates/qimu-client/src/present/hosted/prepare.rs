@@ -8,12 +8,28 @@ use std::sync::{
 };
 use std::time::Instant;
 
+/// Startup segment timings (2026-12-23): read = resolve
+/// versions/language + snapshot readers (package bytes are
+/// lazy now), check = preflight, build = model build/parse,
+/// preview = start-thumbnail decode. Carried to the adopt
+/// seat so one `show.start` line in client-startup.log
+/// names the slow segment on a real device, no env switch
+/// needed; the same numbers ride the perf log when on.
+#[derive(Default, Clone, Copy)]
+pub(super) struct ShowTimings {
+    pub(super) read_ms: u128,
+    pub(super) check_ms: u128,
+    pub(super) build_ms: u128,
+    pub(super) preview_ms: u128,
+}
+
 pub(super) struct PreparedShow {
     pub(super) doc: Arc<deckcraft_model::Presentation>,
     pub(super) build_damage: BuildDamage,
     pub(super) notice: String,
     pub(super) started: Instant,
     pub(super) preview: Option<egui::ColorImage>,
+    pub(super) timings: ShowTimings,
 }
 
 impl PreparedShow {
@@ -23,11 +39,12 @@ impl PreparedShow {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
         let started = Instant::now();
-        let notice = crate::release_ui::check_show(
-            spec.pages.iter().map(|p| p.package.as_slice()),
+        let notice = crate::release_ui::check_show_spec(
+            &spec.pages,
             spec.personalize.as_ref(),
             cancelled,
         )?;
+        let check_ms = started.elapsed().as_millis();
         let (doc, build_damage) = models.build(spec, cancelled)?;
         Ok(Self {
             doc,
@@ -35,6 +52,11 @@ impl PreparedShow {
             notice,
             started,
             preview: None,
+            timings: ShowTimings {
+                check_ms,
+                build_ms: started.elapsed().as_millis() - check_ms,
+                ..Default::default()
+            },
         })
     }
 }
@@ -89,11 +111,9 @@ impl BarShow {
                 // the exact same resolver as export. Skip the base64 round-trip.
                 let (bytes, _, snapshot) =
                     App::local_index_deck(local, id, selection, cancelled)?;
-                let notice = crate::release_ui::check_show(
-                    std::iter::once(bytes.as_slice()),
-                    None,
-                    cancelled,
-                )?;
+                let read_ms = started.elapsed().as_millis();
+                let notice = crate::release_ui::check_show(&bytes, None, cancelled)?;
+                let check_ms = started.elapsed().as_millis() - read_ms;
                 if cancelled() {
                     return Ok(None);
                 }
@@ -111,6 +131,12 @@ impl BarShow {
                     notice,
                     started,
                     preview: None,
+                    timings: ShowTimings {
+                        read_ms,
+                        check_ms,
+                        build_ms: started.elapsed().as_millis() - read_ms - check_ms,
+                        preview_ms: 0,
+                    },
                 };
                 return Ok(Some(Ready {
                     prepared,
@@ -126,6 +152,7 @@ impl BarShow {
         let Some(spec) = spec else { return Ok(None) };
         let read_ms = started.elapsed().as_millis();
         let mut prepared = PreparedShow::build(models, &spec, cancelled)?;
+        prepared.timings.read_ms = read_ms;
         // The speculative budgets bound package bytes, not the
         // decoded media they expand to; drop an oversized
         // prefetch instead of holding it until the click (the
@@ -158,16 +185,22 @@ impl BarShow {
                 .iter()
                 .any(|m| m.content_type.eq_ignore_ascii_case("image/gif"))
         {
+            let preview_started = Instant::now();
             prepared.preview = spec
                 .pages
                 .get(from)
                 .and_then(|page| crate::local_render::cached_show_preview(page, local));
+            prepared.timings.preview_ms = preview_started.elapsed().as_millis();
         }
         crate::perf_log(&format!(
-            "show.prepare pages={} read_ms={} total_ms={}",
+            "show.prepare pages={} read_ms={} check_ms={} build_ms={} preview_ms={} total_ms={} speculative={}",
             spec.page_count(),
-            read_ms,
-            started.elapsed().as_millis()
+            prepared.timings.read_ms,
+            prepared.timings.check_ms,
+            prepared.timings.build_ms,
+            prepared.timings.preview_ms,
+            started.elapsed().as_millis(),
+            speculative
         ));
         Ok(Some(Ready {
             prepared,
@@ -291,6 +324,12 @@ impl ShowPreload {
 
 pub(crate) struct PendingShow {
     speculative: bool,
+    /// The click adopted a standing preload (vs a cold spawn
+    /// at click time); logged on the show.start line.
+    preload_hit: bool,
+    /// Click instant for the queue segment; a preload's spawn
+    /// instant would count idle browsing time as queueing.
+    queued_at: Instant,
     request: Arc<BarShow>,
     cancelled: Arc<AtomicBool>,
     rx: mpsc::Receiver<(ShowModelStore, PreparedResult)>,
@@ -314,11 +353,11 @@ impl App {
                 && !v.is_empty()
                 && v.len() <= 8
         }) else {
-            self.show_preload = None;
+            self.harvest_preload();
             return;
         };
         let Some(local) = self.local.as_ref() else {
-            self.show_preload = None;
+            self.harvest_preload();
             return;
         };
         let now = Instant::now();
@@ -361,7 +400,13 @@ impl App {
             }
             return;
         }
-        let delay = std::time::Duration::from_millis(450);
+        // 200ms settle (was 450, 2026-12-23): select-then-play
+        // inside the old window always missed the preload and
+        // paid the cold async path the preload exists to hide.
+        // Still long enough that click-through browsing does
+        // not spawn a build per card.
+        let delay = std::time::Duration::from_millis(200);
+        self.harvest_preload();
         self.show_preload = Some(ShowPreload {
             versions,
             from,
@@ -429,6 +474,29 @@ impl App {
         );
     }
 
+    /// Drop the standing preload, keeping any model store its
+    /// worker already finished building: L1/L2 entries are
+    /// content-addressed, so they stay valid for the next
+    /// launch even when this preload's deck no longer matches
+    /// (stamp moved, target changed, another door launched).
+    /// Discarding them made the click rebuild from cold
+    /// (2026-12-23). A still-running worker is cancelled by
+    /// the drop, as before.
+    pub(crate) fn harvest_preload(&mut self) {
+        let slot = self.show_preload.take();
+        self.harvest_slot(slot);
+    }
+
+    fn harvest_slot(&mut self, slot: Option<ShowPreload>) {
+        if let Some(mut slot) = slot {
+            if let Some(job) = slot.job.take() {
+                if let Ok((models, _)) = job.rx.try_recv() {
+                    self.show_models.absorb(models);
+                }
+            }
+        }
+    }
+
     fn start_bar_job(&mut self, request: BarShow, ui: Option<&egui::Ui>) {
         if self.pending_show.is_some() || !request.mode.is_show() || self.view_slots.show.is_some()
         {
@@ -438,7 +506,7 @@ impl App {
         // it was built for; a Pages/Index launch must not keep
         // it (and its worker) alive through the show.
         if !matches!(request.source, Source::Versions(_)) {
-            self.show_preload = None;
+            self.harvest_preload();
         }
         if !crate::direct_show::direct_show_enabled() || self.local.is_none() {
             request.fallback(self, ui);
@@ -451,6 +519,7 @@ impl App {
         let Some(ctx) = self.egui_ctx.clone() else {
             return;
         };
+        let mut preload_miss = "none";
         if let (Some(mut slot), Source::Versions(versions)) =
             (self.show_preload.take(), &request.source)
         {
@@ -460,13 +529,46 @@ impl App {
                 if let Some(mut pending) = slot.job.take() {
                     // The worker builds the same read-only model in both modes.
                     pending.request = Arc::new(request);
-                    self.pending_show = Some(pending);
-                    crate::perf_log("show.preload matched");
+                    pending.preload_hit = true;
+                    pending.queued_at = Instant::now();
+                    // A finished preload adopts in the click
+                    // frame itself: routing it through the
+                    // loading screen cost a whole extra frame
+                    // (poll next frame, guest the frame after)
+                    // even when everything was already built —
+                    // slower than the pre-async synchronous
+                    // start it replaced (2026-12-23).
+                    match pending.rx.try_recv() {
+                        Ok((models, result)) => {
+                            self.show_models.absorb(models);
+                            crate::perf_log("show.preload matched ready");
+                            self.finish_pending(pending, result, ui);
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            crate::perf_log("show.preload matched waiting");
+                            self.pending_show = Some(pending);
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.finish_pending(
+                                pending,
+                                Err(crate::tr("放映准备线程已退出").into()),
+                                ui,
+                            );
+                        }
+                    }
                     ctx.request_repaint();
                     return;
                 }
+                preload_miss = "not_spawned";
+            } else if slot.matches(&local, versions, request.from) {
+                preload_miss = "stamp_changed";
+                self.harvest_slot(Some(slot));
+            } else {
+                preload_miss = "target_changed";
+                self.harvest_slot(Some(slot));
             }
         }
+        crate::perf_log(&format!("show.click preload_miss={preload_miss}"));
         match PendingShow::spawn(local, request, self.show_models.clone(), ctx.clone(), false) {
             Ok(pending) => self.pending_show = Some(pending),
             Err(e) => self.say(craft_i18n::fmt(
@@ -507,7 +609,7 @@ impl App {
         }
         let result = match pending.rx.try_recv() {
             Ok((models, result)) => {
-                self.show_models = models;
+                self.show_models.absorb(models);
                 result
             }
             Err(mpsc::TryRecvError::Empty) => {
@@ -517,10 +619,25 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => Err(crate::tr("放映准备线程已退出").into()),
         };
         ctx.request_repaint();
+        self.finish_pending(pending, result, Some(ui));
+    }
+
+    /// Land a finished preparation: adopt, retry a speculative
+    /// failure without its budgets, or fall back whole-deck.
+    /// Shared by the loading-screen poll and the click frame's
+    /// ready-preload fast path, so both land identically.
+    fn finish_pending(
+        &mut self,
+        pending: PendingShow,
+        result: PreparedResult,
+        ui: Option<&egui::Ui>,
+    ) {
+        let request = pending.request.clone();
         // A prefetch budget or transient lookup failure must never
         // constrain an explicit launch. Retry without speculative limits.
         if pending.speculative && result.is_err() {
             if let Source::Versions(versions) = &request.source {
+                crate::perf_log("show.preload speculative_failed retry");
                 self.queue_module_show(
                     request.title.clone(),
                     versions.clone(),
@@ -530,36 +647,54 @@ impl App {
                 return;
             }
         }
+        let queue_ms = pending.queued_at.elapsed().as_millis();
+        let preload_hit = pending.preload_hit;
+        let mut adopted: Option<(usize, ShowTimings, u128)> = None;
         let result = result.and_then(|ready| {
             let Some(ready) = ready else { return Ok(false) };
+            let pages = ready.prepared.doc.slides.len();
+            let timings = ready.prepared.timings;
             let from = if let Some(snapshot) = ready.index_snapshot {
-                let Some(from) = self.index_show_start(&snapshot, ready.prepared.doc.slides.len())
-                else {
+                let Some(from) = self.index_show_start(&snapshot, pages) else {
                     return Ok(true);
                 };
                 from
             } else {
                 request.from
             };
-            self.adopt_prepared_show(&request.title, ready.prepared, request.mode, from)?;
+            let adopt_ms =
+                self.adopt_prepared_show(&request.title, ready.prepared, request.mode, from)?;
+            adopted = Some((pages, timings, adopt_ms));
             Ok(true)
         });
         match result {
-            Ok(true) => return,
+            Ok(true) => {
+                if let Some((pages, t, adopt_ms)) = adopted {
+                    // One always-on line per show start (the
+                    // startup log rotates at 1MB): the segment
+                    // split a real-device report can be read
+                    // from without an env switch. First-frame
+                    // render rides the perf log (show.first_frame).
+                    startup_log(&format!(
+                        "show.start pages={pages} preload={} queue_ms={queue_ms} read_ms={} check_ms={} build_ms={} preview_ms={} adopt_ms={adopt_ms}",
+                        if preload_hit { "hit" } else { "miss" },
+                        t.read_ms, t.check_ms, t.build_ms, t.preview_ms
+                    ));
+                }
+            }
             Err(e) if matches!(request.source, Source::Index { .. }) => {
                 self.say(craft_i18n::fmt(
                     tr("演示失败：{e}"),
                     &[("e", &e.to_string())],
                 ));
-                return;
             }
             Err(e) => {
                 self.show_models.stats.fallbacks += 1;
                 startup_log(&format!("{} {e}", tr("放映准备失败，正在尝试兼容模式")));
+                request.fallback(self, ui);
             }
-            Ok(false) => {}
+            Ok(false) => request.fallback(self, ui),
         }
-        request.fallback(self, Some(ui));
     }
 }
 
@@ -598,6 +733,8 @@ impl PendingShow {
             cancelled,
             rx,
             speculative,
+            preload_hit: false,
+            queued_at: Instant::now(),
         })
     }
 }

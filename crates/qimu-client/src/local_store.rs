@@ -2219,14 +2219,15 @@ impl LocalStore {
                 let Some(reader) = reader else {
                     return Ok(None);
                 };
-                let Ok(bytes) = reader.read() else {
-                    return Ok(None);
-                };
-                pages.push(crate::direct_show::SpecPage {
-                    page_id: page.page_id.clone(),
-                    fp: page.content_hash.clone(),
-                    package: bytes,
-                });
+                // Lazy: bytes load only on a cache miss
+                // downstream (see SpecPage). An unreadable
+                // package now surfaces there and the caller
+                // falls back whole-deck, as before.
+                pages.push(crate::direct_show::SpecPage::new(
+                    page.page_id.clone(),
+                    page.content_hash.clone(),
+                    reader,
+                ));
                 scripts.push(if include_notes {
                     page.notes_text.clone()
                 } else {
@@ -2281,7 +2282,13 @@ impl LocalStore {
                 (table.as_slice(), None)
             };
             if pages.is_empty() { return Err(tr("没有可演示的页面").into()); }
-            if speculative && readers.len() + pages.len() > 32 {
+            // 160, not 32 (2026-12-23): a typical module deck
+            // runs past 32 pages, so the old cap made preload
+            // fail for exactly the decks it exists for and the
+            // click paid a speculative error plus a full
+            // rebuild. The byte/media budgets below still
+            // bound what a speculative build may hold.
+            if speculative && readers.len() + pages.len() > 160 {
                 return Err("show preload page budget".into());
             }
             for page in pages {
@@ -2293,15 +2300,22 @@ impl LocalStore {
         }
         drop(store);
         let mut pages = Vec::with_capacity(readers.len());
-        let mut bytes = 0usize;
+        let mut bytes = 0u64;
         for (page_id, fp, reader) in readers {
             if cancelled() { return Err(crate::tr("放映已取消").into()); }
-            let package = reader.read()?;
-            bytes = bytes.saturating_add(package.len());
-            if speculative && bytes > 64 << 20 {
-                return Err("show preload byte budget".into());
+            // Lazy pages: the speculative budget reads stored
+            // sizes, never the packages themselves. An unknown
+            // size (missing part) fails the speculative build;
+            // the explicit launch then reports the real read
+            // error through its fallback, unchanged.
+            let page = crate::direct_show::SpecPage::new(page_id, fp, reader);
+            if speculative {
+                bytes = bytes.saturating_add(page.stored_size().ok_or("show preload byte budget")?);
+                if bytes > 64 << 20 {
+                    return Err("show preload byte budget".into());
+                }
             }
-            pages.push(crate::direct_show::SpecPage { page_id, fp, package });
+            pages.push(page);
         }
         Ok(crate::direct_show::ShowDeckSpec { pages, scripts, personalize: None })
     }

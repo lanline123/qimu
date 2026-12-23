@@ -105,15 +105,58 @@ pub fn direct_show_enabled() -> bool {
 
 /// One page of a show, resolved to its local page entity:
 /// the entity id and its package content hash (the L1 key),
-/// plus the entity's single-page package bytes — the import
-/// input. This is the only place package bytes still cross
-/// on this road: one small package per page, instead of one
-/// assembled deck.
+/// plus a lazy reader for the entity's single-page package.
+/// The bytes load on first use and are shared by clones:
+/// a repeat play whose page models (L1/L2) and preflight
+/// findings are already cached never reads, reassembles or
+/// re-hashes a single package (2026-12-23 startup fix —
+/// the eager read paid recipe assembly + SHA-256 verify
+/// per page before the cache lookup could even run).
 #[derive(Clone)]
 pub struct SpecPage {
     pub page_id: String,
     pub fp: String,
-    pub package: Vec<u8>,
+    load: std::sync::Arc<PageLoad>,
+}
+
+struct PageLoad {
+    reader: qimu_core::store_files::FileReader,
+    bytes: std::sync::OnceLock<Result<Vec<u8>, String>>,
+}
+
+impl SpecPage {
+    pub fn new(
+        page_id: String,
+        fp: String,
+        reader: qimu_core::store_files::FileReader,
+    ) -> Self {
+        SpecPage {
+            page_id,
+            fp,
+            load: std::sync::Arc::new(PageLoad {
+                reader,
+                bytes: std::sync::OnceLock::new(),
+            }),
+        }
+    }
+
+    /// The package bytes, read (and verified by the store)
+    /// once, on whichever seat first needs them: the
+    /// preflight on a findings-cache miss, or the importer
+    /// on an L1 miss.
+    pub fn package(&self) -> Result<&[u8], String> {
+        self.load
+            .bytes
+            .get_or_init(|| self.load.reader.read())
+            .as_deref()
+            .map_err(|e| e.clone())
+    }
+
+    /// Stored package size without reading it (speculative
+    /// budget accounting); `None` when a part is missing.
+    pub fn stored_size(&self) -> Option<u64> {
+        self.load.reader.stored_size()
+    }
 }
 
 /// A deck resolved for direct construction: the ordered
@@ -376,6 +419,27 @@ impl ShowModelStore {
         Ok((pres, damage))
     }
 
+    /// Merge another store's cached models into this one
+    /// (a finished preload worker's clone, harvested when
+    /// its deck no longer matches the click): entries are
+    /// content-addressed, so keeping both sides' work is
+    /// always valid and never overwrites a fresher build.
+    pub fn absorb(&mut self, other: ShowModelStore) {
+        for (fp, frag) in other.l1 {
+            if !self.l1.contains_key(&fp) {
+                self.l1_put(fp, frag);
+            }
+        }
+        for entry in other.l2 {
+            if !self.l2.iter().any(|(key, _, _)| *key == entry.0) {
+                self.l2.push(entry);
+            }
+        }
+        while self.l2.len() > L2_DECK_KEEP {
+            self.l2.remove(0);
+        }
+    }
+
     fn l1_get(&mut self, fp: &str) -> Option<Arc<PageFragment>> {
         let frag = self.l1.get(fp)?.clone();
         if let Some(pos) = self.l1_order.iter().position(|f| f == fp) {
@@ -409,7 +473,7 @@ impl ShowModelStore {
 /// merged deck's damage note is their sum, as the byte
 /// road's whole-deck report is its own).
 fn import_page(page: &SpecPage) -> Result<Arc<PageFragment>, String> {
-    let (pres, lost, warnings) = deckcraft_pptx::import_report(&page.package)
+    let (pres, lost, warnings) = deckcraft_pptx::import_report(page.package()?)
         .map_err(|e| format!("页 {} 导入失败：{e}", page.page_id))?;
     let media_bytes = pres.media.iter().map(|m| m.data.len()).sum();
     Ok(Arc::new(PageFragment {
