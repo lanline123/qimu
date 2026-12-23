@@ -171,7 +171,16 @@ impl crate::store::Store {
                         // to match. The replacement starts in
                         // its native order.
                         if let Some(object) = payload.as_object_mut() {
-                            if object.remove("page_order").is_some() {
+                            // single_page names a page of the
+                            // SOURCE module; carried onto the
+                            // replacement it could never stand.
+                            // The replacement restores the
+                            // whole group (M2); a resulting
+                            // duplicate slot rejects the whole
+                            // commit at commit validation.
+                            let removed_order = object.remove("page_order").is_some();
+                            let removed_single = object.remove("single_page").is_some();
+                            if removed_order || removed_single {
                                 entry.entry_json = payload.to_string();
                             }
                         }

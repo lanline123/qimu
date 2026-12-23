@@ -443,6 +443,11 @@ pub fn merge_pages(
         let rows = stmt.query_map(params![loser_id], |r| r.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
+    // Repointing the loser's references would break the
+    // page identity a single-page entry names (M1).
+    if !reference_ids.is_empty() {
+        guard_single_page_sources(&tx, None, None, &reference_ids)?;
+    }
     tx.execute(
         "UPDATE module_page_references SET page_id=?1 WHERE page_id=?2",
         params![winner, loser_id],
@@ -505,6 +510,9 @@ pub fn unmerge_pages(conn: &mut Connection, merge_id: &str) -> rusqlite::Result<
             conflicts.len(),
             conflicts.join(", ")
         )));
+    }
+    if !restorable.is_empty() {
+        guard_single_page_sources(&tx, None, None, &restorable)?;
     }
     for reference_id in &restorable {
         tx.execute(

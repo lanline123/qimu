@@ -967,6 +967,70 @@ fn single_page_index_survives_reorder_reopen_and_cross_library_fetch() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+
+#[test]
+fn degraded_single_page_never_drags_the_face_and_holders_guard_purge() {
+    use qimu_core::module_model::{entry_single_page, ModuleIndexEntry, SinglePageRef};
+    let root = temp_root("single-degraded");
+    let mut store = Store::open(&root).unwrap();
+    let seed = deck_bytes(&["甲", "乙", "丙"], None);
+    let opened = store.open_module_import(&seed, Some("zh"), "原稿").unwrap();
+    let original = store.commit_module_import_new_modules(
+        &opened, &opened.plan, &seed, "原稿", "", "",
+    ).unwrap();
+    let version = original[0].1.id.clone();
+    let pages = store.list_module_pages(&version, "zh").unwrap();
+    let index = store.create_module_index("选页").unwrap();
+    let entry = ModuleIndexEntry {
+        version_id: version.clone(), language: "zh".into(),
+        policy_json: r#"{"mode":"fixed"}"#.into(),
+        entry_json: serde_json::json!({
+            "single_page": SinglePageRef::from_page(&pages[1], 1),
+        }).to_string(),
+    };
+    let head = store.commit_module_index_entries(
+        &index, "main", "test", "选页", &[entry],
+    ).unwrap();
+    // Page merge / fork must not break the named identity (M1).
+    assert!(store.merge_module_pages(&pages[0].id, &pages[1].id, "test").is_err());
+    // A trashed index still holds its head (H1).
+    store.delete_module_index(&index).unwrap();
+    assert!(store.delete_module_version(&version).is_err());
+    store.restore_module_index(&index).unwrap();
+    // Source trashed behind the guard's back (legacy data):
+    // the read degrades instead of erroring, presents
+    // nothing from the bin, and purge stays blocked (H1/H2).
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    conn.execute(
+        "INSERT INTO module_version_trash(version_id,trashed_ms) VALUES(?1,1)",
+        [&version],
+    ).unwrap();
+    drop(conn);
+    let entries = store.read_module_index_entries_resolved(&head).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entry_single_page(&entries[0].entry_json).is_none());
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    assert!(qimu_core::module_model::ordered_entry_pages(&conn, &entries[0])
+        .unwrap().is_empty());
+    conn.execute("DELETE FROM module_version_trash WHERE version_id=?1", [&version]).unwrap();
+    // A release tag alone (head moved on) still guards (H1).
+    conn.execute(
+        "INSERT INTO module_index_release_tags(id,index_id,branch,commit_id,tag,major,minor,patch)
+         VALUES('tag-x',?1,'main',?2,'v1',1,0,0)",
+        rusqlite::params![index, head],
+    ).unwrap();
+    drop(conn);
+    store.commit_module_index_entries(&index, "main", "test", "移除", &[]).unwrap();
+    assert!(store.delete_module_version(&version).is_err());
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    conn.execute("DELETE FROM module_index_release_tags WHERE id='tag-x'", []).unwrap();
+    drop(conn);
+    store.delete_module_version(&version).unwrap();
+    store.purge_module_version(&version).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn one_slide_file_reuses_only_that_page_and_removing_the_entry_releases_it() {
     let _guard = fault_lock();

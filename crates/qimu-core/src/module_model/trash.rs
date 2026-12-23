@@ -665,6 +665,12 @@ pub fn purge_versions(conn: &mut Connection, version_ids: &[String]) -> rusqlite
         module_id=Some(version.module_id.clone());
         versions.push(version);
     }
+    // Purge is the irreversible step: a single page still
+    // held by a branch head / pin / release tag / showroom
+    // anchor (trashed indexes included) blocks it (H1).
+    for version in &versions {
+        guard_single_page_sources(&tx, Some(&version.id), None, &[])?;
+    }
     let mut page_ids = std::collections::HashSet::new();
     for version in &versions {
         let mut stmt = tx.prepare(
@@ -919,6 +925,9 @@ pub fn purge_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result<
     let version_ids = stmt.query_map(params![module_id], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
+    for version_id in &version_ids {
+        guard_single_page_sources(&tx, Some(version_id), None, &[])?;
+    }
     let mut page_ids = std::collections::HashSet::new();
     for version_id in &version_ids {
         let mut stmt = tx.prepare(

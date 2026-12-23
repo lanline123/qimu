@@ -1031,7 +1031,7 @@ impl Store {
         let mut taken: std::collections::HashSet<(String, String)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT module_id,version_id,policy_json FROM module_index_entries
+                    "SELECT module_id,version_id,policy_json,entry_json FROM module_index_entries
                      WHERE commit_id=?1 AND position<>?2",
                 )
                 .map_err(db)?;
@@ -1041,16 +1041,21 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
                     ))
                 })
                 .map_err(db)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db)?;
             rows.into_iter()
-                .map(|(module_id, version_id, policy)| {
+                .map(|(module_id, version_id, policy, entry_json)| {
+                    // A surviving single-page entry holds its
+                    // page slot, not the whole fixed slot, so
+                    // a whole-group repair of the same version
+                    // beside it is not a false duplicate (M2).
                     (
                         module_id,
-                        entry_slot_key(entry_policy_is_latest(&policy), &version_id),
+                        index_entry_slot_key(&policy, &version_id, &entry_json),
                     )
                 })
                 .collect()
@@ -1066,7 +1071,7 @@ impl Store {
                 .ok_or("请选择可用的正式版")?;
             let slot = (
                 v.module_id.clone(),
-                entry_slot_key(entry_policy_is_latest(&row.policy_json), &v.id),
+                index_entry_slot_key(&row.policy_json, &v.id, &row.entry_json),
             );
             if !taken.insert(slot) {
                 return Err("所选模块已在本演示中，同一版本槽不能重复".into());
@@ -1082,7 +1087,13 @@ impl Store {
             module_id,version_id,language,policy_json,entry_json FROM module_index_entries WHERE commit_id=?4 AND position<>?2",
             params![next,pos,replacements.len() as i64-1,commit]).map_err(db)?;
         for (offset, (row, v)) in replacements.iter().zip(checked.iter()).enumerate() {
-            let payload = serde_json::json!({"module_id":v.module_id,"version_id":v.id,"entry_id":crate::auth::new_id("entry"),"language":row.language});
+            let mut payload = serde_json::json!({"module_id":v.module_id,"version_id":v.id,"entry_id":crate::auth::new_id("entry"),"language":row.language});
+            if let Some(single) = entry_single_page(&row.entry_json) {
+                payload["single_page"] = serde_json::json!(single);
+                let object = payload.as_object_mut().expect("payload is an object");
+                page_order::validate_single_page(&tx, &v.id, &row.language, &row.policy_json, object)
+                    .map_err(db)?;
+            }
             tx.execute(
                 "INSERT INTO module_index_entries VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![

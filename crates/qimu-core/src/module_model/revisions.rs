@@ -620,6 +620,12 @@ pub fn edit_page_with_scope(
                 }
                 None => return Err(rusqlite::Error::QueryReturnedNoRows),
             }
+            // Forking repoints this reference at a new entity,
+            // breaking the page identity a single-page entry
+            // names; refuse while one stands (M1).
+            guard_single_page_sources(
+                &tx, None, None, std::slice::from_ref(&reference_id.to_string()),
+            )?;
             // The fork: a new entity born carrying the edited
             // content, its own baseline revision naming the
             // fork, and the one reference repointed at it.

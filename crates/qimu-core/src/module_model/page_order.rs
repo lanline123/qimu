@@ -142,10 +142,35 @@ pub fn ordered_entry_pages(
     conn: &Connection,
     entry: &ModuleIndexEntry,
 ) -> rusqlite::Result<Vec<Page>> {
+    // A trashed or purged source never presents, and one
+    // broken single-page entry degrades to missing instead
+    // of failing the whole face (H2). The resolved reads
+    // strip a degraded single_page before this point, so a
+    // whole-group landing on the latest formal still shows;
+    // a stored entry read directly shows nothing rather
+    // than silently expanding one page into the whole group.
+    match get_version(conn, &entry.version_id)? {
+        Some(version) if version.trashed_ms.is_none() => {}
+        _ => return Ok(Vec::new()),
+    }
     let pages = list_pages(conn, &entry.version_id, &entry.language)?;
     if let Some(mut selected) = entry_single_page(&entry.entry_json) {
-        selected.resolve(&pages)?;
-        return Ok(vec![pages[selected.slot].clone()]);
+        if selected.resolve(&pages).is_ok() {
+            return Ok(vec![pages[selected.slot].clone()]);
+        }
+        // revise_language renames the only group in place:
+        // the identity (group/reference/page) still names
+        // the page under its new language (M1).
+        for content in list_languages(conn, &entry.version_id)? {
+            if content.page_group_id != selected.group_id {
+                continue;
+            }
+            let renamed = list_pages(conn, &entry.version_id, &content.language)?;
+            if selected.resolve(&renamed).is_ok() {
+                return Ok(vec![renamed[selected.slot].clone()]);
+            }
+        }
+        return Ok(Vec::new());
     }
     let order = entry_page_order(&entry.entry_json, pages.len());
     if order.iter().copied().eq(0..pages.len()) {
@@ -175,23 +200,42 @@ pub(super) fn pin_payloads(
     rows.collect()
 }
 
-/// Protect the exact source of live branch entries and published pins.
-/// Historical commits alone must not permanently prevent deletion.
+/// Protect the exact source of every commit some live or
+/// restorable holder still presents: branch heads (a trashed
+/// index restores with its head, so it counts too), published
+/// pins, release tags, and showroom canon_commit_id anchors
+/// (H1). A purely historical commit with no holder must not
+/// permanently prevent deletion.
 pub(crate) fn guard_single_page_sources(
     conn: &Connection,
     version: Option<&str>,
     group: Option<&str>,
     references: &[String],
 ) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare(
+    // The showroom table belongs to the store layer and may
+    // be absent (or predate canon_commit_id) in a bare
+    // module-model database; probe before naming it.
+    let showroom_anchor: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('showroom')
+                       WHERE name='canon_commit_id')",
+        [],
+        |r| r.get(0),
+    )?;
+    let anchor = if showroom_anchor {
+        " OR EXISTS (SELECT 1 FROM showroom s WHERE s.canon_commit_id=e.commit_id)"
+    } else {
+        ""
+    };
+    let sql = format!(
         "SELECT e.entry_json FROM module_index_entries e
-         JOIN module_index_commits c ON c.id=e.commit_id
          WHERE (?1 IS NULL OR e.version_id=?1)
            AND instr(e.entry_json,'single_page')>0
-           AND NOT EXISTS (SELECT 1 FROM module_index_trash t WHERE t.index_id=c.index_id)
            AND (EXISTS (SELECT 1 FROM module_index_branches b WHERE b.head_commit_id=e.commit_id)
-                OR EXISTS (SELECT 1 FROM module_index_pins p WHERE p.commit_id=e.commit_id AND p.position=e.position))"
-    )?;
+                OR EXISTS (SELECT 1 FROM module_index_pins p WHERE p.commit_id=e.commit_id AND p.position=e.position)
+                OR EXISTS (SELECT 1 FROM module_index_release_tags t WHERE t.commit_id=e.commit_id)
+                {anchor})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     for row in stmt.query_map([version], |r| r.get::<_, String>(0))? {
         let Some(page) = entry_single_page(&row?) else {
             continue;
@@ -207,31 +251,126 @@ pub(crate) fn guard_single_page_sources(
     Ok(())
 }
 
+/// Read-time verdict for one stored entry (H2/H3): a valid
+/// single page stands as itself; a degraded one (source
+/// trashed/purged/consumed, page identity gone, malformed
+/// payload, or a strategy list naming another version)
+/// loses only its single_page marker and falls through the
+/// caller's whole-group fixed chain — landing on the latest
+/// active formal, or standing as missing — instead of
+/// erroring the whole face or presenting a trashed source.
+pub(super) enum SelectedResolution {
+    NotSingle,
+    Valid(ModuleIndexEntry),
+    /// Payload with single_page stripped, for the normal chain.
+    Degraded(String),
+}
+
+/// The language the single page actually stands in: the
+/// stored language when it still holds the identity, else
+/// the group_id's current language (revise_language renames
+/// in place, M1). None when the identity is gone.
+fn selected_language(
+    conn: &Connection,
+    version: &str,
+    language: &str,
+    selected: &SinglePageRef,
+) -> rusqlite::Result<Option<String>> {
+    let mut probe = selected.clone();
+    if probe.resolve(&list_pages(conn, version, language)?).is_ok() {
+        return Ok(Some(language.to_string()));
+    }
+    for content in list_languages(conn, version)? {
+        if content.page_group_id != selected.group_id {
+            continue;
+        }
+        if probe
+            .resolve(&list_pages(conn, version, &content.language)?)
+            .is_ok()
+        {
+            return Ok(Some(content.language));
+        }
+    }
+    Ok(None)
+}
+
+fn selected_stands(
+    conn: &Connection,
+    version: &str,
+    language: &str,
+    policy: &str,
+    payload: &mut serde_json::Value,
+) -> rusqlite::Result<Option<String>> {
+    if entry_policy_is_latest(policy) || resolve_version_id(conn, version)? != version {
+        return Ok(None);
+    }
+    match get_version(conn, version)? {
+        Some(v) if v.trashed_ms.is_none() => {}
+        _ => return Ok(None),
+    }
+    let Some(object) = payload.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(selected) = object
+        .get("single_page")
+        .and_then(|v| serde_json::from_value::<SinglePageRef>(v.clone()).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(actual) = selected_language(conn, version, language, &selected)? else {
+        return Ok(None);
+    };
+    // Re-anchor the slot cache on the standing identity.
+    let mut anchored = selected;
+    anchored.resolve(&list_pages(conn, version, &actual)?)?;
+    object.insert("single_page".into(), serde_json::json!(anchored));
+    if object.contains_key("language") {
+        object.insert("language".into(), serde_json::json!(actual));
+    }
+    Ok(Some(actual))
+}
+
 pub(super) fn resolve_selected_entry(
     conn: &Connection,
     version: &str,
     language: &str,
     policy: &str,
     raw: &str,
-) -> rusqlite::Result<Option<ModuleIndexEntry>> {
+) -> rusqlite::Result<SelectedResolution> {
     if !raw.contains("single_page") {
-        return Ok(None);
+        return Ok(SelectedResolution::NotSingle);
     }
-    let mut payload: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|_| rusqlite::Error::InvalidParameterName("索引条目格式错误".into()))?;
-    let Some(obj) = payload
-        .as_object_mut()
-        .filter(|o| o.contains_key("single_page"))
-    else {
-        return Ok(None);
+    let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Ok(SelectedResolution::Degraded(raw.to_string()));
     };
-    validate_single_page(conn, version, language, policy, obj)?;
-    Ok(Some(ModuleIndexEntry {
-        version_id: version.into(),
-        language: language.into(),
-        policy_json: policy.into(),
-        entry_json: payload.to_string(),
-    }))
+    if payload.get("single_page").is_none() {
+        return Ok(SelectedResolution::NotSingle);
+    }
+    match selected_stands(conn, version, language, policy, &mut payload)? {
+        Some(actual) => Ok(SelectedResolution::Valid(ModuleIndexEntry {
+            version_id: version.into(),
+            language: actual,
+            policy_json: policy.into(),
+            entry_json: payload.to_string(),
+        })),
+        None => Ok(SelectedResolution::Degraded(strip_single_page(&payload))),
+    }
+}
+
+/// The payload as a whole-group entry: single_page removed,
+/// everything else (entry identity included) untouched.
+pub(super) fn strip_single_page(payload: &serde_json::Value) -> String {
+    let mut payload = payload.clone();
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("single_page");
+    }
+    payload.to_string()
+}
+
+pub(super) fn strip_single_page_raw(raw: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map(|payload| strip_single_page(&payload))
+        .unwrap_or_else(|_| raw.to_string())
 }
 
 pub(crate) fn index_entry_slot_key(policy: &str, version: &str, payload: &str) -> String {
@@ -246,25 +385,21 @@ pub(super) fn resolve_selected_pin(
     pin: &ModuleIndexPin,
     commit: &str,
     source: Option<&serde_json::Value>,
-) -> rusqlite::Result<Option<ModuleIndexEntry>> {
+) -> rusqlite::Result<SelectedResolution> {
     let Some(mut payload) = source.filter(|p| p.get("single_page").is_some()).cloned() else {
-        return Ok(None);
+        return Ok(SelectedResolution::NotSingle);
     };
-    if let Some(object) = payload.as_object_mut() {
-        validate_single_page(
-            conn,
-            &pin.version_id,
-            &pin.language,
-            &pin.policy_json,
-            object,
-        )?;
+    match selected_stands(conn, &pin.version_id, &pin.language, &pin.policy_json, &mut payload)? {
+        Some(actual) => {
+            payload["pin_commit_id"] = serde_json::json!(commit);
+            payload["pinned_version_id"] = serde_json::json!(pin.version_id);
+            Ok(SelectedResolution::Valid(ModuleIndexEntry {
+                version_id: pin.version_id.clone(),
+                language: actual,
+                policy_json: pin.policy_json.clone(),
+                entry_json: payload.to_string(),
+            }))
+        }
+        None => Ok(SelectedResolution::Degraded(strip_single_page(&payload))),
     }
-    payload["pin_commit_id"] = serde_json::json!(commit);
-    payload["pinned_version_id"] = serde_json::json!(pin.version_id);
-    Ok(Some(ModuleIndexEntry {
-        version_id: pin.version_id.clone(),
-        language: pin.language.clone(),
-        policy_json: pin.policy_json.clone(),
-        entry_json: payload.to_string(),
-    }))
 }

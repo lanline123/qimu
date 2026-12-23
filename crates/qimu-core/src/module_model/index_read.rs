@@ -374,10 +374,15 @@ pub fn read_index_entries_resolved_for_language(
     drop(stmt);
 
     let mut resolved_entries = Vec::with_capacity(rows.len());
-    for (module_id, version_id, language, policy_json, entry_json) in rows {
-        if let Some(selected) = page_order::resolve_selected_entry(conn, &version_id, &language, &policy_json, &entry_json)? {
-            resolved_entries.push(selected);
-            continue;
+    for (module_id, version_id, language, policy_json, mut entry_json) in rows {
+        match page_order::resolve_selected_entry(conn, &version_id, &language, &policy_json, &entry_json)? {
+            page_order::SelectedResolution::Valid(selected) => {
+                resolved_entries.push(selected);
+                continue;
+            }
+            // Degraded single page: whole-group fixed chain below (H2).
+            page_order::SelectedResolution::Degraded(stripped) => entry_json = stripped,
+            page_order::SelectedResolution::NotSingle => {}
         }
         let is_latest = entry_policy_is_latest(&policy_json);
         // The language this read is for (language spec \§三;
@@ -639,11 +644,23 @@ pub fn read_index_pins_resolved_for_language(
     let payloads = page_order::pin_payloads(conn, &set.commit_id)?;
     let mut resolved_entries = Vec::with_capacity(set.pins.len());
     for pin in &set.pins {
-        let source = payloads.get(pin.position as usize).and_then(Option::as_ref);
-        if let Some(entry) = page_order::resolve_selected_pin(conn, pin, &set.commit_id, source)? {
-            resolved_entries.push(entry);
-            continue;
+        let mut source_owned: Option<serde_json::Value> = None;
+        match page_order::resolve_selected_pin(
+            conn, pin, &set.commit_id,
+            payloads.get(pin.position as usize).and_then(Option::as_ref),
+        )? {
+            page_order::SelectedResolution::Valid(entry) => {
+                resolved_entries.push(entry);
+                continue;
+            }
+            page_order::SelectedResolution::Degraded(stripped) => {
+                source_owned = serde_json::from_str(&stripped).ok();
+            }
+            page_order::SelectedResolution::NotSingle => {}
         }
+        let source = source_owned.as_ref().or_else(|| {
+            payloads.get(pin.position as usize).and_then(Option::as_ref)
+        });
         // The same chain as the working face's resolved read
         // (line L2 / audit G-07): the caller's request, then the
         // base-language order's head; the pin's frozen language is
@@ -804,15 +821,36 @@ pub fn read_index_entries_resolved_for_surface(
     for (position, (module_id, version_id, language, policy_json, entry_json)) in
         rows.into_iter().enumerate()
     {
-        if let Some(selected) = page_order::resolve_selected_entry(conn, &version_id, &language, &policy_json, &entry_json)? {
-            resolved_entries.push(selected);
-            continue;
-        }
         let directive = strategy_directive(
             tier,
             surface,
             listed.get(&(position as i64)).map(|v| v.as_str()),
         );
+        // A single page goes through the strategy list too
+        // (H3): only when the reviewed/frozen list names the
+        // very version the page was picked from does the
+        // single page stand; a list naming another version
+        // presents that version whole-group, and a degraded
+        // source falls through the same chain (H2).
+        let listed_elsewhere = match &directive {
+            StrategyDirective::ReviewedVersion(v) | StrategyDirective::FrozenVersion(v) => {
+                v != &version_id
+            }
+            _ => false,
+        };
+        let mut entry_json = entry_json;
+        if listed_elsewhere && entry_json.contains("single_page") {
+            entry_json = page_order::strip_single_page_raw(&entry_json);
+        } else {
+            match page_order::resolve_selected_entry(conn, &version_id, &language, &policy_json, &entry_json)? {
+                page_order::SelectedResolution::Valid(selected) => {
+                    resolved_entries.push(selected);
+                    continue;
+                }
+                page_order::SelectedResolution::Degraded(stripped) => entry_json = stripped,
+                page_order::SelectedResolution::NotSingle => {}
+            }
+        }
         let resolved_id =
             resolve_strategy_identity(conn, &module_id, &version_id, &directive)?;
         let effective_language = requested_language
@@ -917,11 +955,23 @@ pub fn read_index_pins_resolved_for_surface(
     let payloads = page_order::pin_payloads(conn, &set.commit_id)?;
     let mut resolved_entries = Vec::with_capacity(set.pins.len());
     for pin in &set.pins {
-        let source = payloads.get(pin.position as usize).and_then(Option::as_ref);
-        if let Some(entry) = page_order::resolve_selected_pin(conn, pin, &set.commit_id, source)? {
-            resolved_entries.push(entry);
-            continue;
+        let mut source_owned: Option<serde_json::Value> = None;
+        match page_order::resolve_selected_pin(
+            conn, pin, &set.commit_id,
+            payloads.get(pin.position as usize).and_then(Option::as_ref),
+        )? {
+            page_order::SelectedResolution::Valid(entry) => {
+                resolved_entries.push(entry);
+                continue;
+            }
+            page_order::SelectedResolution::Degraded(stripped) => {
+                source_owned = serde_json::from_str(&stripped).ok();
+            }
+            page_order::SelectedResolution::NotSingle => {}
         }
+        let source = source_owned.as_ref().or_else(|| {
+            payloads.get(pin.position as usize).and_then(Option::as_ref)
+        });
         let effective_language = requested_language
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty())
