@@ -579,6 +579,16 @@ impl Store {
             params![show, title],
         )
         .map_err(db)?;
+        // Drop the first-language slot left from the
+        // custom rename: it outranks the base column in
+        // every display read, so a column-only reset
+        // would leave the custom name standing on cards
+        // and block the follow trigger thereafter.
+        tx.execute(
+            "DELETE FROM object_names WHERE kind='showroom' AND object_id=?1 AND lang=?2",
+            params![show, self.first_lang_code()],
+        )
+        .map_err(db)?;
         tx.execute(
             "UPDATE release_preferences SET custom_title=0 WHERE showroom_id=?1",
             [show],

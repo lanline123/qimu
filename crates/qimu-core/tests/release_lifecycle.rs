@@ -438,3 +438,46 @@ fn local_show_counts_as_module_reference() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn showroom_title_follows_index_until_customised_and_reset() {
+    let (root, mut s, index, first) = seed("release-title");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    assert_eq!(s.get_showroom(&show).unwrap().unwrap().title, "主索引");
+    // Index rename: the show title follows.
+    s.update_module_index(&index, "新索引名", "", "").unwrap();
+    assert_eq!(s.get_showroom(&show).unwrap().unwrap().title, "新索引名");
+    // A non-first-language rename writes only that slot;
+    // it must not stop the base title following.
+    s.rename_showroom(&show, "English Deck", Some("en")).unwrap();
+    s.update_module_index(&index, "再改名", "", "").unwrap();
+    assert_eq!(s.get_showroom(&show).unwrap().unwrap().title, "再改名");
+    // A first-language rename customises: follow stops.
+    // The composite history id renames the show itself.
+    let release = s.showroom_release_history(&show).unwrap()[0].id.clone();
+    s.rename_showroom(&format!("{show}@{release}"), "自定义名", None)
+        .unwrap();
+    s.update_module_index(&index, "第三次改名", "", "").unwrap();
+    assert_eq!(s.get_showroom(&show).unwrap().unwrap().title, "自定义名");
+    assert_eq!(
+        s.object_name("showroom", &show, None).unwrap().as_deref(),
+        Some("自定义名")
+    );
+    // Reset restores the index name on every read path
+    // (base column and display slot) and re-arms follow.
+    s.reset_showroom_title(&show).unwrap();
+    assert_eq!(s.get_showroom(&show).unwrap().unwrap().title, "第三次改名");
+    assert_eq!(
+        s.object_name("showroom", &show, None).unwrap().as_deref(),
+        Some("第三次改名")
+    );
+    s.update_module_index(&index, "第四次改名", "", "").unwrap();
+    assert_eq!(
+        s.object_name("showroom", &show, None).unwrap().as_deref(),
+        Some("第四次改名")
+    );
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -344,12 +344,31 @@ impl Store {
     /// owner's explicit retitle of the standing row. Mirrors
     /// rename_index's shape.
     pub fn rename_showroom(&self, id: &str, title: &str, lang: Option<&str>) -> SResult<()> {
+        // A history-version deck carries the composite
+        // show@release id; the rename lands on the show
+        // itself, never on a phantom composite row.
+        let id: &str = match id.split_once('@') {
+            Some((show, release)) => {
+                if self.get_showroom_release(show, release)?.is_none() {
+                    return Err("演示条目不存在".into());
+                }
+                show
+            }
+            None => id,
+        };
         if self.object_base_name("showroom", id)?.is_none() {
             return Err("演示条目不存在".into());
         }
         self.set_object_name("showroom", id, title, lang)?;
-        self.conn.execute("INSERT INTO release_preferences(showroom_id,custom_title) VALUES(?1,1)
-            ON CONFLICT(showroom_id) DO UPDATE SET custom_title=1",[id]).map_err(db_err)?;
+        // Only a first-language rename is a custom title
+        // that stops following the source index; writing
+        // another language's slot leaves the base title
+        // (and its follow rule) untouched.
+        let first = self.first_lang_code();
+        if lang.is_none_or(|l| l.is_empty() || l == first) {
+            self.conn.execute("INSERT INTO release_preferences(showroom_id,custom_title) VALUES(?1,1)
+                ON CONFLICT(showroom_id) DO UPDATE SET custom_title=1",[id]).map_err(db_err)?;
+        }
         Ok(())
     }
 
