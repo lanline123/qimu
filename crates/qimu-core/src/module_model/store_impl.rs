@@ -2172,7 +2172,7 @@ impl crate::store::Store {
             releases::add_tag(&tx, index_id, &commit.branch, commit_id, Some(tag))
                 .map_err(|e| match e {
                     rusqlite::Error::SqliteFailure(ref err, _) if err.extended_code == 2067 =>
-                        "此提交已有标签，或标签名及版本号已被使用".to_string(),
+                        "此提交已有标签，或标签名已被使用".to_string(),
                     _ => e.to_string(),
                 })?;
         }

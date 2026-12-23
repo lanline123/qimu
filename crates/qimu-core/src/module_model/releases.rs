@@ -188,7 +188,7 @@ impl Store {
         }
         let tag = add_tag(&tx, index, &branch, &commit, label).map_err(|e| match e {
             rusqlite::Error::SqliteFailure(ref err, _) if err.extended_code == 2067 => {
-                "标签名或版本号已使用".to_string()
+                "标签名已使用".to_string()
             }
             _ => db(e),
         })?;

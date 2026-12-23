@@ -291,20 +291,36 @@ fn semver_tag_after_freeform_label_and_rename_collisions() {
         .unwrap();
     assert_eq!(named.tag, "V1.0.0");
     assert_eq!((named.number.major, named.number.minor, named.number.patch), (1, 0, 1));
-    // Rename onto a taken numeric slot: friendly, not raw SQLite.
-    let err = s.rename_release_tag(&free.id, "V1.0.1").unwrap_err();
-    assert!(err.contains("版本号已使用"), "{err}");
-    assert!(!err.contains("UNIQUE"), "{err}");
-    // Rename to a free semver name syncs the numeric columns.
+    // Custom name and internal ordering number are
+    // independent (eae1bcca, confirmed design): renaming
+    // onto a semver spelling whose number another release
+    // holds is not a collision — only the text changes,
+    // the numeric identity is immutable.
+    s.rename_release_tag(&free.id, "V1.0.1").unwrap();
     s.rename_release_tag(&free.id, "V3.0.0").unwrap();
     let show = s
         .publish_local_release(&index, "main", &first, "tester")
         .unwrap();
+    s.publish_local_release(&index, "main", &next, "tester")
+        .unwrap();
     let history = s.showroom_release_history(&show).unwrap();
-    assert_eq!(history[0].tag, "V3.0.0");
+    // Ordering and latest follow the immutable numbers,
+    // never the custom names: V3.0.0-the-name (number
+    // 1.0.0) still sorts below V1.0.0-the-name (1.0.1),
+    // and the show presents the numeric latest.
+    assert_eq!(history[0].tag, "V1.0.0");
     assert_eq!(
         (history[0].number.major, history[0].number.minor, history[0].number.patch),
-        (3, 0, 0)
+        (1, 0, 1)
+    );
+    assert_eq!(history[1].tag, "V3.0.0");
+    assert_eq!(
+        (history[1].number.major, history[1].number.minor, history[1].number.patch),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        s.get_showroom(&show).unwrap().unwrap().canon_commit_id.as_deref(),
+        Some(next.as_str())
     );
     // Rename onto a taken name: friendly too.
     let err = s.rename_release_tag(&named.id, "V3.0.0").unwrap_err();
