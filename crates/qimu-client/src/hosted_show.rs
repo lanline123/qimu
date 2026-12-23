@@ -46,7 +46,7 @@ pub(crate) use stage::blurred_preview;
 
 use base64::Engine as _;
 use deckcraft_engine::Session;
-use deckcraft_ui_egui::{Services, SlideApp, UiLocale, ViewMode};
+use deckcraft_ui_egui::{PresenterPlacement, Services, SlideApp, UiLocale, ViewMode};
 use serde_json::{Value, json};
 
 /// The guest editing surface's interface language, mirroring the
@@ -105,16 +105,34 @@ pub(crate) fn audience_viewport_id() -> egui::ViewportId {
 }
 
 /// The audience window's builder, rebuilt identically every
-/// frame: born fullscreen on the target display (position
-/// lands at creation and never fights a later drag).
-pub(crate) fn audience_builder(pos: Option<egui::Pos2>) -> egui::ViewportBuilder {
+/// frame: born borderless-fullscreen on the target display,
+/// named by its `available_monitors()` index.
+///
+/// Deliberately NO `with_position`: that was the 2026-12-23
+/// "放映未在正确位置全屏" defect. egui-winit turns
+/// `with_fullscreen(true)` into `Fullscreen::Borderless(None)`
+/// (the display is left to the platform) and then, after
+/// creating the window, unconditionally applies the builder
+/// position with `set_outer_position(ppp * pos)`
+/// (`apply_viewport_builder_to_window`) — shifting the
+/// fullscreen window by the position's +40 inset (and, when
+/// the displays' scale factors differ, by the ratio of the
+/// created window's ppp to the target display's scale, since
+/// the position had been computed in the target's points).
+/// `with_monitor` is the fork's mechanism for exactly this:
+/// creation requests `Fullscreen::Borderless(Some(monitor))`,
+/// so the window is born covering that display at any scale,
+/// and with no position there is nothing to shift it
+/// afterwards. `None` (no display could be named) keeps
+/// plain fullscreen on the platform's choice.
+pub(crate) fn audience_builder(monitor: Option<usize>) -> egui::ViewportBuilder {
     let mut builder = egui::ViewportBuilder::default()
         .with_title("启幕放映")
         .with_fullscreen(true)
         .with_decorations(false)
         .with_active(true);
-    if let Some(pos) = pos {
-        builder = builder.with_position(pos);
+    if let Some(monitor) = monitor {
+        builder = builder.with_monitor(monitor);
     }
     builder
 }
@@ -127,7 +145,7 @@ pub(crate) fn audience_builder(pos: Option<egui::Pos2>) -> egui::ViewportBuilder
 /// exactly the same hosting rules (module doc, rules 1–4).
 fn slide_app_shell(
     displays: Option<Box<dyn FnMut() -> Option<usize>>>,
-    presenter_pos: Option<egui::Pos2>,
+    presenter_pos: Option<PresenterPlacement>,
 ) -> SlideApp {
     let mut services = Services::default();
     services.ui_locale = deckcraft_ui_locale();
@@ -141,12 +159,14 @@ fn slide_app_shell(
     services.host_owns_fullscreen = true;
     services.host_show_viewport = Some(audience_viewport_id());
     // Presenter dual-screen arrangement (user ruling 2026-12-01):
-    // the caller computed the Presenter View window's target point
-    // on the second display (present.rs `presenter_arrange_screens`);
-    // the guest asks the service once when the show starts and
-    // opens its presenter window there. `None` keeps the
-    // platform's default placement — the single-display case (D1)
-    // and every non-show guest.
+    // the caller computed the Presenter View window's target corner
+    // on the second display (present/hosted.rs
+    // `presenter_arrange_screens`), in physical pixels plus a
+    // points approximation; the guest asks the service once when
+    // the show starts and places its presenter window there
+    // exactly, whatever the displays' scale factors. `None` keeps
+    // the platform's default placement — the single-display case
+    // (D1) and every non-show guest.
     if let Some(pos) = presenter_pos {
         services.presenter_pos = Some(Box::new(move || Some(pos)));
     }
@@ -160,7 +180,7 @@ fn load_slide_app(
     name: &str,
     bytes: &[u8],
     displays: Option<Box<dyn FnMut() -> Option<usize>>>,
-    presenter_pos: Option<egui::Pos2>,
+    presenter_pos: Option<PresenterPlacement>,
 ) -> Result<(SlideApp, DamageNote), String> {
     let mut app = slide_app_shell(displays, presenter_pos);
     // Same checked importer and damage reporting as file.openBytes,
@@ -190,12 +210,12 @@ pub struct HostedShow {
     /// field, the same one the presenter window's close
     /// button writes.
     presenter: bool,
-    /// Where the audience window opens: a point on the
-    /// target display (presenter mode: the primary screen,
-    /// the presenter window takes screen 2; play: the
-    /// display the main window is on). `None` lets the
-    /// platform place it.
-    audience_pos: Option<egui::Pos2>,
+    /// Which display the audience window covers, by
+    /// `available_monitors()` index (presenter mode: the
+    /// primary screen, the presenter window takes screen 2;
+    /// play: the display the main window is on). `None`
+    /// lets the platform place the fullscreen window.
+    audience_monitor: Option<usize>,
 }
 
 impl HostedShow {
@@ -243,8 +263,8 @@ impl HostedShow {
     /// on a single screen too.
     ///
     /// `presenter_pos` is the dual-screen arrangement's other half
-    /// (user ruling 2026-12-01): the point on the second display
-    /// the guest opens its Presenter View window at, computed by
+    /// (user ruling 2026-12-01): the corner on the second display
+    /// the guest places its Presenter View window at, computed by
     /// the caller (`presenter_arrange_screens`) when a second
     /// display is connected; `None` on a single display and for
     /// Play starts.
@@ -254,7 +274,7 @@ impl HostedShow {
         mode: crate::DcMode,
         from: usize,
         displays: Option<Box<dyn FnMut() -> Option<usize>>>,
-        presenter_pos: Option<egui::Pos2>,
+        presenter_pos: Option<PresenterPlacement>,
     ) -> Result<Self, String> {
         if matches!(
             mode,
@@ -277,7 +297,7 @@ impl HostedShow {
             stage: stage::AudienceStage::default(),
             damage,
             presenter: matches!(mode, crate::DcMode::Presenter),
-            audience_pos: None,
+            audience_monitor: None,
         })
     }
 
@@ -305,7 +325,7 @@ impl HostedShow {
         mode: crate::DcMode,
         from: usize,
         displays: Option<Box<dyn FnMut() -> Option<usize>>>,
-        presenter_pos: Option<egui::Pos2>,
+        presenter_pos: Option<PresenterPlacement>,
     ) -> Result<Self, String> {
         if matches!(
             mode,
@@ -341,7 +361,7 @@ impl HostedShow {
             stage: stage::AudienceStage::default(),
             damage,
             presenter: matches!(mode, crate::DcMode::Presenter),
-            audience_pos: None,
+            audience_monitor: None,
         })
     }
 
@@ -366,9 +386,10 @@ impl HostedShow {
         }
     }
 
-    /// Where the audience window opens (see `audience_pos`).
-    pub fn set_audience_pos(&mut self, pos: Option<egui::Pos2>) {
-        self.audience_pos = pos;
+    /// Which display the audience window covers (see
+    /// `audience_monitor`).
+    pub fn set_audience_monitor(&mut self, monitor: Option<usize>) {
+        self.audience_monitor = monitor;
     }
 
     /// Per-frame background half, forwarded exactly as DeckCraft's
@@ -401,7 +422,7 @@ impl HostedShow {
         let mut close_requested = false;
         ctx.show_viewport_immediate(
             audience_viewport_id(),
-            audience_builder(self.audience_pos),
+            audience_builder(self.audience_monitor),
             |ui, _| {
                 close_requested =
                     ui.input(|i| i.viewport().close_requested());
@@ -1049,6 +1070,23 @@ mod tests {
                 .expect("clean deck starts a Presenter show");
         assert!(show.presenter(), "Presenter start reads as presenter");
         assert_eq!(show.damage.lost_slides, 0);
+    }
+
+    #[test]
+    fn audience_builder_names_the_monitor_and_never_a_position() {
+        // The fullscreen-offset regression (2026-12-23): a builder
+        // position is applied to the created window with
+        // set_outer_position, shifting it off the display it was
+        // born covering. The target display is named by monitor
+        // index only.
+        let builder = audience_builder(Some(1));
+        assert_eq!(builder.monitor, Some(1));
+        assert_eq!(builder.position, None);
+        assert_eq!(builder.fullscreen, Some(true));
+        let unnamed = audience_builder(None);
+        assert_eq!(unnamed.monitor, None);
+        assert_eq!(unnamed.position, None);
+        assert_eq!(unnamed.fullscreen, Some(true));
     }
 
     #[test]

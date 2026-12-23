@@ -211,8 +211,8 @@ impl App {
             bytes.len(),
             t0.elapsed().as_millis()
         ));
-        show.set_audience_pos(
-            self.audience_window_pos(matches!(mode, DcMode::Presenter)),
+        show.set_audience_monitor(
+            self.audience_monitor_index(matches!(mode, DcMode::Presenter)),
         );
         let d = show.damage;
         // A live show owns the window; a standing bar preload
@@ -296,8 +296,8 @@ impl App {
             Err(e) => return Err(e),
         };
         show.set_start_preview(from, preview, presented);
-        show.set_audience_pos(
-            self.audience_window_pos(matches!(mode, DcMode::Presenter)),
+        show.set_audience_monitor(
+            self.audience_monitor_index(matches!(mode, DcMode::Presenter)),
         );
         let d = show.damage;
         self.harvest_preload();
@@ -368,6 +368,37 @@ impl App {
         self.local.as_ref()?.selected_show_spec(pages, &|| false)
     }
 
+    /// Which display the audience window covers, as an
+    /// `available_monitors()` index — the unit
+    /// `ViewportBuilder::with_monitor` speaks, and the same
+    /// enumeration egui-winit resolves it against at window
+    /// creation. Presenter mode keeps the established
+    /// arrangement (audience on the primary display, the
+    /// presenter window on screen 2); play covers the
+    /// display the main window is on. `None` when no window
+    /// handle was captured or the target display is not in
+    /// the enumeration: the builder then asks for plain
+    /// fullscreen and the platform chooses.
+    pub(crate) fn audience_monitor_index(&self, presenter: bool) -> Option<usize> {
+        let window = self.winit_window.clone()?;
+        let target = if presenter {
+            window.primary_monitor()
+        } else {
+            window.current_monitor().or_else(|| window.primary_monitor())
+        }?;
+        // Displays are keyed by (position, size), as in
+        // `presenter_arrange_screens` below: mirrored outputs
+        // share a key and the first of them is named, which
+        // covers the same picture either way.
+        let key = |m: &winit::monitor::MonitorHandle| {
+            let p = m.position();
+            let sz = m.size();
+            (p.x, p.y, sz.width, sz.height)
+        };
+        let target_key = key(&target);
+        window.available_monitors().position(|m| key(&m) == target_key)
+    }
+
     /// Presenter dual-screen arrangement (user ruling
     /// 2026-12-01, screen swap — supersedes the same day's
     /// earlier division and 方案甲 of 2026-11-30): with at
@@ -378,16 +409,15 @@ impl App {
     ///
     /// DeckCraft's window model defines the two windows but
     /// no placement for either (fork audit 2026-12-01: the
-    /// audience is the host root viewport fullscreened in
-    /// place, the presenter window is built with title + size
-    /// only, and neither the library, nor DeckCraft's own app
+    /// presenter window is built with title + size only, and
+    /// neither the library, nor DeckCraft's own app
     /// entry, nor its settings name a display for anything),
     /// so the host supplies the missing placement inside that
     /// model: the client's own window is NOT moved — the
-    /// guest's root-viewport fullscreen happens in place, on
-    /// the main screen — and this function only returns the
-    /// point the guest must open its presenter window at,
-    /// which the caller hands to `HostedShow` as a service
+    /// audience window covers the main screen — and this
+    /// function only returns the corner the guest must place
+    /// its presenter window at, which the caller hands to
+    /// `HostedShow` as a service
     /// (`Services::presenter_pos` in the fork). The earlier
     /// arrangement moved the main window onto the other
     /// display for the show and restored it afterwards; that
@@ -400,33 +430,14 @@ impl App {
     /// no captured window handle, or no display distinct from
     /// the primary (mirrored outputs): the show still starts,
     /// both windows on the one screen (D1). The returned
-    /// point is egui screen points — physical ÷ screen 2's
-    /// own scale factor, inset from its top-left corner — the
-    /// unit `ViewportBuilder::with_position` speaks.
-    /// Where the audience window opens: presenter mode
-    /// keeps the established arrangement (audience on the
-    /// primary display, presenter window on screen 2);
-    /// play opens on the display the main window is on.
-    /// The point is egui screen points, inset from the
-    /// display's top-left — the unit
-    /// `ViewportBuilder::with_position` speaks; the builder
-    /// is fullscreen, so the window fills that display.
-    pub(crate) fn audience_window_pos(&self, presenter: bool) -> Option<egui::Pos2> {
-        let window = self.winit_window.clone()?;
-        let target = if presenter {
-            window.primary_monitor()
-        } else {
-            window.current_monitor().or_else(|| window.primary_monitor())
-        }?;
-        let scale = target.scale_factor() as f32;
-        let pos = target.position();
-        Some(egui::pos2(
-            pos.x as f32 / scale + 40.0,
-            pos.y as f32 / scale + 40.0,
-        ))
-    }
-
-    pub(crate) fn presenter_arrange_screens(&mut self) -> Option<egui::Pos2> {
+    /// placement names screen 2's top-left corner inset by
+    /// 40 of screen 2's points, in physical pixels (exact on
+    /// any scale combination) plus that corner in screen 2's
+    /// points as the builder seed (see
+    /// `deckcraft_ui_egui::PresenterPlacement`).
+    pub(crate) fn presenter_arrange_screens(
+        &mut self,
+    ) -> Option<deckcraft_ui_egui::PresenterPlacement> {
         let window = self.winit_window.clone()?;
         let monitors: Vec<winit::monitor::MonitorHandle> = window.available_monitors().collect();
         if monitors.len() < 2 {
@@ -459,15 +470,20 @@ impl App {
         let pkey = key(&primary);
         // Screen 2: the first display that is not screen 1.
         let second = monitors.iter().find(|m| key(m) != pkey).cloned()?;
-        // The presenter window's target point: screen 2's
-        // top-left corner, inset so the window's frame clears
-        // the screen corner, in egui screen points (screen
-        // 2's own scale factor is the divisor — the window is
-        // being sent to it).
+        // The presenter window's target corner: screen 2's
+        // top-left, inset 40 of screen 2's points so the
+        // window's frame clears the screen corner. Physical
+        // pixels are the exact form (the guest corrects to
+        // them from inside its own window, so differing scale
+        // factors cannot misplace it); the points form only
+        // seeds the builder near the target.
         let scale = second.scale_factor() as f32;
         let sp = second.position();
         let inset = 40.0;
-        Some(egui::pos2(sp.x as f32 / scale + inset, sp.y as f32 / scale + inset))
+        Some(deckcraft_ui_egui::PresenterPlacement {
+            physical: egui::pos2(sp.x as f32 + inset * scale, sp.y as f32 + inset * scale),
+            approx_points: egui::pos2(sp.x as f32 / scale + inset, sp.y as f32 / scale + inset),
+        })
     }
 
     /// Present a showroom item (T2). The export always carries the

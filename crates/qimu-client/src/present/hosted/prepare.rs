@@ -468,10 +468,10 @@ pub(crate) struct PendingShow {
     /// instant would count idle browsing time as queueing.
     queued_at: Instant,
     request: Arc<BarShow>,
-    /// Where the audience window opens (see
-    /// `HostedShow::audience_pos`); computed when the
+    /// Which display the audience window covers (see
+    /// `HostedShow::audience_monitor`); computed when the
     /// thumbnail first presents.
-    audience_pos: Option<egui::Pos2>,
+    audience_monitor: Option<usize>,
     /// The early first frame, once drawn: the start
     /// thumbnail opens instantly on the top layer, opaque
     /// and stretched to fill — no fade-in, no host-page
@@ -813,15 +813,15 @@ impl App {
                 // guest lands in the same window and
                 // crossfades blur to clear. Escape or the
                 // window's close request cancels the wait.
-                if pending.audience_pos.is_none() {
-                    pending.audience_pos = self.audience_window_pos(
+                if pending.audience_monitor.is_none() {
+                    pending.audience_monitor = self.audience_monitor_index(
                         matches!(pending.request.mode, DcMode::Presenter),
                     );
                 }
                 let mut cancel = false;
                 ctx.show_viewport_immediate(
                     crate::hosted_show::audience_viewport_id(),
-                    crate::hosted_show::audience_builder(pending.audience_pos),
+                    crate::hosted_show::audience_builder(pending.audience_monitor),
                     |ui, _| {
                         cancel = ui.input(|i| {
                             i.viewport().close_requested()
@@ -884,7 +884,7 @@ impl App {
                 // Without a presented frame the host page
                 // simply stays up through the retry.
                 if let Some(next) = self.pending_show.as_mut() {
-                    next.audience_pos = pending.audience_pos;
+                    next.audience_monitor = pending.audience_monitor;
                     next.preview_texture = pending.preview_texture.take();
                     next.preview_presented = pending.preview_presented;
                     next.preview_frame_logged = pending.preview_frame_logged;
@@ -1007,7 +1007,7 @@ impl PendingShow {
             rx,
             speculative,
             preload_hit: false,
-            audience_pos: None,
+            audience_monitor: None,
             preview_texture: None,
             preview_presented: false,
             preview_frame_logged: false,

@@ -3367,7 +3367,7 @@ impl App {
                 // Built-in presenter fallback: same new
                 // fullscreen audience window as the hosted
                 // show; the main window stays untouched.
-                let pos = self.audience_window_pos(p.speaker);
+                let monitor = self.audience_monitor_index(p.speaker);
                 let ctx = ui.ctx().clone();
                 // The immediate-viewport callback is FnMut
                 // (a discarded pass re-runs it): carry the
@@ -3376,7 +3376,7 @@ impl App {
                 let mut ended = false;
                 ctx.show_viewport_immediate(
                     hosted_show::audience_viewport_id(),
-                    hosted_show::audience_builder(pos),
+                    hosted_show::audience_builder(monitor),
                     |ui, _| {
                         if let Some(p) = state.take() {
                             let screen = ui.max_rect();
