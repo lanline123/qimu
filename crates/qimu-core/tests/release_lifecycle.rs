@@ -313,3 +313,49 @@ fn semver_tag_after_freeform_label_and_rename_collisions() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn local_publish_heals_dangling_show_and_respects_owner_state() {
+    let (root, mut s, index, first) = seed("release-prior");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    // Another owner publishing the same branch gets their
+    // own show, never tester's.
+    let other = s
+        .publish_local_release(&index, "main", &first, "other")
+        .unwrap();
+    assert_ne!(show, other);
+    assert_eq!(
+        s.publish_local_release(&index, "main", &first, "other").unwrap(),
+        other
+    );
+    drop(s);
+    // The other owner's show leaves the live state and
+    // tester's showroom row vanishes under its links.
+    let db = Connection::open(root.join("qimu.db")).unwrap();
+    db.execute("UPDATE showroom SET state='pending_admin' WHERE id=?1", [&other])
+        .unwrap();
+    db.execute("DELETE FROM showroom WHERE id=?1", [&show]).unwrap();
+    drop(db);
+    let mut s = Store::open(&root).unwrap();
+    // Dangling links heal: a fresh show stands instead of
+    // a permanent "restore from recycle bin" refusal.
+    let healed = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    assert_ne!(healed, show);
+    assert_eq!(s.showroom_release_history(&healed).unwrap().len(), 1);
+    assert_eq!(
+        s.publish_local_release(&index, "main", &first, "tester").unwrap(),
+        healed
+    );
+    // The non-live show is not adopted either.
+    let relived = s
+        .publish_local_release(&index, "main", &first, "other")
+        .unwrap();
+    assert_ne!(relived, other);
+    assert_eq!(s.get_showroom(&relived).unwrap().unwrap().state, "live");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -323,12 +323,33 @@ impl Store {
             Some(t) => t,
             None => add_tag(&tx, index_id, branch, commit_id, None).map_err(db)?,
         };
+        // Self-heal dangling links first: a showroom row
+        // deleted out from under its release links used to
+        // be picked as `prior` forever, and every later
+        // publish died on "restore it from the recycle bin"
+        // for a presentation that no longer exists anywhere.
+        tx.execute(
+            "DELETE FROM showroom_releases
+             WHERE release_id IN (SELECT id FROM module_index_release_tags
+                                  WHERE index_id=?1 AND branch=?2)
+               AND showroom_id NOT IN (SELECT id FROM showroom)",
+            params![index_id, branch],
+        )
+        .map_err(db)?;
+        // The standing local show for this branch is this
+        // owner's live one; another owner's show, or a
+        // non-live (pending/rejected) row that happens to
+        // link the same releases, is never adopted.
+        // Deterministic pick when history left several.
         let prior: Option<String> = tx
             .query_row(
                 "SELECT r.showroom_id FROM showroom_releases r
             JOIN module_index_release_tags t ON t.id=r.release_id
-            WHERE t.index_id=?1 AND t.branch=?2 LIMIT 1",
-                params![index_id, branch],
+            JOIN showroom s ON s.id=r.showroom_id
+            WHERE t.index_id=?1 AND t.branch=?2
+              AND s.submitted_by=?3 AND s.state='live'
+            ORDER BY s.created_ms,s.id LIMIT 1",
+                params![index_id, branch, owner],
                 |r| r.get(0),
             )
             .optional()
