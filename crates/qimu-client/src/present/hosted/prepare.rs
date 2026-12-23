@@ -406,11 +406,12 @@ impl App {
         // Still long enough that click-through browsing does
         // not spawn a build per card.
         let delay = std::time::Duration::from_millis(200);
+        let weak = Arc::downgrade(local);
         self.harvest_preload();
         self.show_preload = Some(ShowPreload {
             versions,
             from,
-            local: Arc::downgrade(local),
+            local: weak,
             due: now + delay,
             stamp: (0, 0),
             job: None,

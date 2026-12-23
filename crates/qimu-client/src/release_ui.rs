@@ -248,8 +248,8 @@ impl App {
 /// launch, before the model cache could answer). The byte door has
 /// no identity but the bytes, so it hashes as before. Bytes load
 /// lazily through `load`, only on a findings-cache miss.
-pub(crate) fn check_show_spec(
-    pages: &[crate::direct_show::SpecPage],
+pub(crate) fn check_show_spec<'a>(
+    pages: &'a [crate::direct_show::SpecPage],
     personalize: Option<&std::collections::BTreeMap<String, String>>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
@@ -261,21 +261,21 @@ pub(crate) fn check_show_spec(
     let loaders: Vec<_> = pages.iter().map(page_loader).collect();
     check_parts(
         pages.iter().zip(&loaders).map(|(page, load)| {
-            (Some(page.fp.as_str()), load as &dyn Fn() -> Result<&[u8], String>)
+            (Some(page.fp.as_str()), load as &dyn Fn() -> Result<&'a [u8], String>)
         }),
         personalize,
         cancelled,
     )
 }
 
-pub(crate) fn check_show(
-    bytes: &[u8],
+pub(crate) fn check_show<'a>(
+    bytes: &'a [u8],
     personalize: Option<&std::collections::BTreeMap<String, String>>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let load = || Ok(bytes);
     check_parts(
-        std::iter::once((None, &load as &dyn Fn() -> Result<&[u8], String>)),
+        std::iter::once((None, &load as &dyn Fn() -> Result<&'a [u8], String>)),
         personalize,
         cancelled,
     )
