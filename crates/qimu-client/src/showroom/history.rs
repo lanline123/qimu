@@ -15,7 +15,7 @@ impl App {
         if number.is_empty() {
             return;
         }
-        if ui.link(&number).on_hover_text("历史版本").clicked() {
+        if ui.link(&number).on_hover_text(tr("历史版本")).clicked() {
             let id = s(item, "id");
             let show = id.split('@').next().unwrap_or("").to_owned();
             match self.load_releases(&show) {
@@ -39,10 +39,10 @@ impl App {
         }
     }
     fn load_releases(&self, show: &str) -> Result<ReleaseBrowser, String> {
-        let local = self.local.as_ref().ok_or("本地库未打开")?;
+        let local = self.local.as_ref().ok_or_else(|| tr("本地库未打开").to_string())?;
         let lang = self.pref_lang();
         let store = local.store.lock().unwrap();
-        let item = store.get_showroom(show)?.ok_or("演示已移入回收站")?;
+        let item = store.get_showroom(show)?.ok_or_else(|| tr("演示已移入回收站").to_string())?;
         let history = store.showroom_release_history(show)?;
         let mut rows = Vec::new();
         for (pos, t) in history.iter().enumerate() {
@@ -82,12 +82,12 @@ impl App {
             && page.rename.is_none()
             && page.remove.is_none();
         ui.horizontal(|ui| {
-            back |= ui.button("← 返回").clicked();
-            ui.heading(format!("{} / 历史版本", page.title));
+            back |= ui.button(tr("← 返回")).clicked();
+            ui.heading(craft_i18n::fmt(tr("{title} / 历史版本"), &[("title", &page.title)]));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut page.search)
-                        .hint_text("搜索版本")
+                        .hint_text(tr("搜索版本"))
                         .desired_width(180.0),
                 );
             });
@@ -117,7 +117,7 @@ impl App {
                     })
                     .collect();
                 if rows.is_empty() {
-                    ui.weak("没有匹配的版本");
+                    ui.weak(tr("没有匹配的版本"));
                 }
                 for group in rows.chunks(columns) {
                     ui.horizontal_top(|ui| {
@@ -149,10 +149,10 @@ impl App {
                                             ui.weak(&number);
                                         }
                                         if row["latest"] == true {
-                                            ui.strong("最新");
+                                            ui.strong(tr("最新"));
                                         }
                                         if row["default"] == true {
-                                            ui.strong("默认");
+                                            ui.strong(tr("默认"));
                                         }
                                     });
                                 },
@@ -172,11 +172,11 @@ impl App {
                                 page.rename = Some((release.clone(), title.clone()));
                             }
                             resp.context_menu(|ui| {
-                                if ui.button("打开").clicked() {
+                                if ui.button(tr("打开")).clicked() {
                                     open = Some((*row).clone());
                                     ui.close()
                                 }
-                                if ui.button("重命名").clicked() {
+                                if ui.button(tr("重命名")).clicked() {
                                     page.rename = Some((release.clone(), title.clone()));
                                     ui.close()
                                 }
@@ -187,13 +187,13 @@ impl App {
                                     "前往或恢复关联索引",
                                     "另存为新索引",
                                 ] {
-                                    if ui.button(label).clicked() {
+                                    if ui.button(tr(label)).clicked() {
                                         action = Some((label, release.clone(), String::new()));
                                         ui.close()
                                     }
                                 }
                                 ui.separator();
-                                if ui.button("删除版本").clicked() {
+                                if ui.button(tr("删除版本")).clicked() {
                                     page.remove = Some(release.clone());
                                     ui.close()
                                 }
@@ -209,15 +209,15 @@ impl App {
         }
         if let Some((id, mut name)) = page.rename.take() {
             let mut close = false;
-            egui::Window::new("重命名 Tag")
+            egui::Window::new(tr("重命名 Tag"))
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
                     ui.add(egui::TextEdit::singleline(&mut name).char_limit(32));
-                    ui.label("索引和演示中的名称将同步更新");
+                    ui.label(tr("索引和演示中的名称将同步更新"));
                     ui.horizontal(|ui| {
-                        close = ui.button("取消").clicked();
-                        if ui.button("保存").clicked() {
+                        close = ui.button(tr("取消")).clicked();
+                        if ui.button(tr("保存")).clicked() {
                             action = Some(("重命名", id.clone(), name.clone()));
                             close = true;
                         }
@@ -229,18 +229,18 @@ impl App {
         }
         if let Some(id) = page.remove.take() {
             let mut close = false;
-            egui::Window::new("删除演示版本")
+            egui::Window::new(tr("删除演示版本"))
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
                     ui.label(if page.rows.len() == 1 {
-                        "最后一个版本将随演示移入回收站。"
+                        tr("最后一个版本将随演示移入回收站。")
                     } else {
-                        "从演示中移除此版本，索引中的 Tag 不受影响。"
+                        tr("从演示中移除此版本，索引中的 Tag 不受影响。")
                     });
                     ui.horizontal(|ui| {
-                        close = ui.button("取消").clicked();
-                        if ui.button("删除").clicked() {
+                        close = ui.button(tr("取消")).clicked();
+                        if ui.button(tr("删除")).clicked() {
                             action = Some(("删除", id.clone(), String::new()));
                             close = true;
                         }
@@ -252,7 +252,7 @@ impl App {
         }
         if let Some((op, id, name)) = action {
             let result = (|| -> Result<Option<String>, String> {
-                let local = self.local.as_ref().ok_or("本地库未打开")?;
+                let local = self.local.as_ref().ok_or_else(|| tr("本地库未打开").to_string())?;
                 let store = local.store.lock().unwrap();
                 match op {
                     "重命名" => store.rename_release_tag(&id, &name)?,

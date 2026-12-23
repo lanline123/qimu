@@ -92,7 +92,7 @@
 	发布到组织	Publish to organization
 	发布到演示	Publish to presentations
 	已发布到本机演示「{title}」{tag}，在演示厅「我的」· 本地演示	Published to local presentations “{title}” {tag}; find it in the showroom under Mine · Local presentations
-	已发布到本机演示「{title}」：本次发布 {published}，演示当前呈现最新版 {presenting}，在演示厅「我的」· 本地演示	Published to local presentations “{title}”: this publish was {published}; the presentation currently shows the latest version {presenting}; find it in the showroom under Mine · Local presentations
+	已发布到本机演示「{title}」：本次发布 {published}，演示当前呈现 {presenting}，在演示厅「我的」· 本地演示	Published to local presentations “{title}”: this publish was {published}; the presentation currently shows {presenting}; find it in the showroom under Mine · Local presentations
 	投稿	Submit
 	请剪切来源模块，再打开目标模块粘贴	Cut the source module first, then open the target module and paste
 	该模块只有一个版本	This module has only one version
@@ -2147,3 +2147,21 @@
 	放映准备失败，正在尝试兼容模式	Could not prepare the slide show. Trying compatibility mode.
 	演示失败：{e}	Slide show failed: {e}
 	服务端未确认模板版式选项，可能版本过旧，请更新服务端后重试。	The server did not confirm the slide-layout option; it may be out of date. Update the server and try again.
+	演示已移入回收站	The presentation has been moved to the recycle bin
+	← 返回	← Back
+	{title} / 历史版本	{title} / Versions
+	搜索版本	Search versions
+	没有匹配的版本	No matching versions
+	最新	Latest
+	默认	Default
+	设为默认版本	Set as default version
+	恢复自动跟随最新版本	Follow the latest version again
+	恢复默认名称	Restore default name
+	前往或恢复关联索引	Open or restore the linked index
+	另存为新索引	Save as a new index
+	删除版本	Delete version
+	重命名 Tag	Rename tag
+	索引和演示中的名称将同步更新	The name updates in both the index and the presentation
+	删除演示版本	Delete presentation version
+	最后一个版本将随演示移入回收站。	The last version goes to the recycle bin with the presentation.
+	从演示中移除此版本，索引中的 Tag 不受影响。	Remove this version from the presentation; the tag in the index is unaffected.
