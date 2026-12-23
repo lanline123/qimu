@@ -113,6 +113,15 @@ impl ShareSubject {
     /// excerpt.
     pub(super) fn server_share_kind(&self) -> Option<&'static str> {
         match self {
+            // A fixed historical release (`show@release_…`)
+            // is a local seat: the server holds no such
+            // referent, and a by-reference share would either
+            // 404 or land the recipient on the base show's
+            // current version instead of the fixed one. It
+            // rides the link form, whose package is assembled
+            // from exactly that release and kept in sync by
+            // the local link tracking (92165bde).
+            ShareSubject::Item(item) if s(item, "id").contains('@') => None,
             ShareSubject::Item(_) => Some("showroom"),
             ShareSubject::ModuleIndex { .. } => Some("module_index"),
             ShareSubject::Pages { .. } => None,

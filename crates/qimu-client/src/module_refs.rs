@@ -115,8 +115,10 @@ impl App {
 
     pub(crate) fn confirm_partial_export(&mut self,id:&str,show:bool)->bool{
         let names=if show && id.contains('@'){
-            let Some(row)=self.find_showroom_item(id) else{return false};
-            let Some(pres)=self.canon_item_presentation(&row) else{return false};
+            let Some(row)=self.find_showroom_item(id) else{
+                self.msg="无法确认该历史版本的缺失模块，已取消导出".into();return false};
+            let Some(pres)=self.canon_item_presentation(&row) else{
+                self.msg="无法确认该历史版本的缺失模块，已取消导出".into();return false};
             pres.missing_modules
         }else{self.missing_names(id,show)};
         if names.is_empty(){return true}
