@@ -1879,8 +1879,8 @@ impl App {
     /// view's tile wall form (280 tiles through the
     /// standard page thumbnail, showroom_columns' grid)
     /// carrying one tile per pick in draft order,
-    /// dragged with the thumbnails wall's own seam
-    /// discipline (deck_drag_target). The top row is
+    /// dragged on the shared drag-float seat
+    /// (long-press, faded float, placeholder + shift). The top row is
     /// the #30 session head's form: 页面排序 named at
     /// the left, 确认 then 取消 at the right. 确认
     /// writes the draft back as the session's pick
@@ -2008,13 +2008,78 @@ impl App {
         let act = act.expect("the head bar drew");
         let confirm = act.confirm;
         let mut cancel = act.cancel;
+        // The drag rides the shared drag-float seat
+        // (user report 2026-12-23: this face still dragged
+        // the old way — instant press, seam line, bare
+        // thumbnail ghost, no placeholder, no shift).
+        // Long-press gate (0.25s), the card itself faded
+        // and floating (paint_drag_float), a placeholder
+        // slot at the seat and the other tiles shifting
+        // aside on DragShiftAnim — the #20/#30 walls'
+        // exact form, wired through dragfloat_*, never
+        // hand-rolled here. The press state rides temp
+        // data; the session's sort_drag stays the armed
+        // seat other code already reads.
+        let press_key = egui::Id::new("pick-sort-press");
+        let mut press = ui
+            .data_mut(|d| {
+                d.get_temp::<Option<(usize, LongPressGate, egui::Vec2, egui::Vec2)>>(press_key)
+            })
+            .flatten();
+        if let Some((idx, gate, _, _)) = &mut press {
+            if !gate.armed {
+                match gate.update(ui.ctx()) {
+                    LongPressStep::Arm => {
+                        if let Some((_, _, drag)) = self.pick_sort_fields() {
+                            *drag = Some(*idx);
+                        }
+                    }
+                    LongPressStep::Cancel => press = None,
+                    LongPressStep::Keep => {}
+                }
+            }
+        }
+        let ids: Vec<String> = draft.iter().map(|pick| pick.module_id.clone()).collect();
+        let dragged_ids: Vec<String> = sort_drag
+            .and_then(|idx| ids.get(idx).cloned())
+            .into_iter()
+            .collect();
+        let display: Vec<Option<usize>> = if dragged_ids.is_empty() {
+            (0..tiles.len()).map(Some).collect()
+        } else {
+            match dragfloat_begin(ui, "pick-sort-rects", "pick-sort-order", &ids, &dragged_ids, false)
+            {
+                Some(slots) => slots
+                    .iter()
+                    .map(|slot| {
+                        slot.as_ref()
+                            .map(|id| ids.iter().position(|r| r == id).unwrap_or(0))
+                    })
+                    .collect(),
+                None => (0..tiles.len()).map(Some).collect(),
+            }
+        };
+        let placeholder_active = display.iter().any(|slot| slot.is_none());
+        let prev_heights: std::collections::HashMap<String, f32> =
+            dragfloat_prev(ui, "pick-sort-rects")
+                .rects
+                .into_iter()
+                .map(|(id, rect)| (id, rect.height()))
+                .collect();
         let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let mut store_rects: Vec<(String, egui::Rect)> = Vec::new();
         // The sort wall counts its columns from the
         // viewport width measured outside its scroll area,
         // the picking wall's discipline (module_wall_body):
         // the content's own available_width can ratchet
         // wider than the screen and stop the wrap.
         let sort_w = (ui.available_width() - 40.0).max(1.0);
+        let (cols, cell_w) = card_grid(sort_w);
+        let tile_h = prev_heights
+            .values()
+            .next()
+            .copied()
+            .unwrap_or(cell_w * 9.0 / 16.0 + 24.0);
         egui::Frame::new()
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
@@ -2031,42 +2096,77 @@ impl App {
                             );
                             return;
                         }
-                        let total = tiles.len();
-                        let (cols, cell_w) = card_grid(sort_w);
+                        let total = display.len();
                         for row_start in (0..total).step_by(cols) {
                             let row_end = (row_start + cols).min(total);
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
-                                for idx in row_start..row_end {
-                                    let (name, cover, strategy) = &tiles[idx];
-                                    ui.vertical(|ui| {
-                                        ui.set_width(cell_w);
-                                        let page = ShowroomPage {
-                                            version_id: cover.clone(),
-                                            slot: 0,
-                                            note: String::new(),
-                                            lang: String::new(),
-                                        };
-                                        let response = self.showroom_page_thumbnail(
+                                for slot_pos in row_start..row_end {
+                                    let Some(idx) = display[slot_pos] else {
+                                        let rect = dragfloat_placeholder_slot(
                                             ui,
-                                            &page,
-                                            cell_w,
-                                            sort_drag == Some(idx),
-                                            false,
-                                            None,
+                                            egui::vec2(cell_w, tile_h),
                                         );
-                                        rects.push((idx, response.rect));
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{}. {} \u{b7} {}",
-                                                idx + 1,
-                                                name,
-                                                strategy
-                                            ))
-                                            .size(11.0)
-                                            .color(palette_color(TEXT_FAINT)),
+                                        if let Some(from) = sort_drag {
+                                            rects.push((from, rect));
+                                            if let Some(id) = ids.get(from) {
+                                                store_rects.push((id.clone(), rect));
+                                            }
+                                        }
+                                        continue;
+                                    };
+                                    let (name, cover, strategy) = &tiles[idx];
+                                    let page = ShowroomPage {
+                                        version_id: cover.clone(),
+                                        slot: 0,
+                                        note: String::new(),
+                                        lang: String::new(),
+                                    };
+                                    let caption = format!(
+                                        "{}. {} \u{b7} {}",
+                                        slot_pos + 1,
+                                        name,
+                                        strategy
+                                    );
+                                    let layout_rect = if placeholder_active {
+                                        let this = &mut *self;
+                                        let (layout, _) = dragfloat_slot(
+                                            ui,
+                                            egui::vec2(cell_w, tile_h),
+                                            &ids[idx],
+                                            |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(cell_w);
+                                                    this.showroom_page_thumbnail(
+                                                        ui, &page, cell_w, false, false, None,
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(caption.clone())
+                                                            .size(11.0)
+                                                            .color(palette_color(TEXT_FAINT)),
+                                                    );
+                                                });
+                                            },
                                         );
-                                    });
+                                        layout
+                                    } else {
+                                        let mut tile_rect = egui::Rect::NOTHING;
+                                        ui.vertical(|ui| {
+                                            ui.set_width(cell_w);
+                                            let response = self.showroom_page_thumbnail(
+                                                ui, &page, cell_w, false, false, None,
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(caption.clone())
+                                                    .size(11.0)
+                                                    .color(palette_color(TEXT_FAINT)),
+                                            );
+                                            tile_rect = response.rect.union(ui.min_rect());
+                                        });
+                                        tile_rect
+                                    };
+                                    rects.push((idx, layout_rect));
+                                    store_rects.push((ids[idx].clone(), layout_rect));
                                 }
                             });
                             if row_end < total {
@@ -2075,40 +2175,60 @@ impl App {
                         }
                     });
             });
-        // The drag, on the thumbnails wall's discipline: a
-        // press on a tile holds it, the seam paints where
-        // it would land, the release moves it in the draft
-        // and nowhere else.
+        dragfloat_store_rects(ui, "pick-sort-rects", store_rects);
+        // A fresh press starts the long-press watch; the
+        // drag arms only through the gate above.
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let primary_down = ui.input(|i| i.pointer.primary_down());
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             cancel = true;
+            press = None;
         }
-        if let Some(pos) = pointer {
-            if primary_down
-                && sort_drag.is_none()
-                && ui.input(|i| i.pointer.primary_pressed())
-            {
-                if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
-                    if let Some((idx, _)) = rects.iter().find(|(_, r)| r.contains(origin)) {
-                        if let Some((_, _, drag)) = self.pick_sort_fields() {
-                            *drag = Some(*idx);
-                        }
-                    }
+        if press.is_none()
+            && sort_drag.is_none()
+            && ui.input(|i| i.pointer.primary_pressed())
+        {
+            if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+                if let Some((idx, rect)) =
+                    rects.iter().find(|(_, r)| r.contains(origin)).map(|(i, r)| (*i, *r))
+                {
+                    let now = ui.input(|i| i.time);
+                    press = Some((
+                        idx,
+                        LongPressGate::start(now, origin),
+                        origin - rect.min,
+                        rect.size(),
+                    ));
                 }
             }
-            if let Some(from) = sort_drag {
-                let target = deck_drag_target(&rects, pos);
-                paint_page_drag_seam(ui, &rects, target);
-                if let Some((_, cover, _)) = tiles.get(from) {
-                    let ghost_w = rects
-                        .get(from)
-                        .map(|(_, r)| r.width())
-                        .unwrap_or(280.0);
-                    let tex = self.thumb(cover, 0).map(|t| t.id());
-                    paint_page_drag_ghost(ui, pos, ghost_w, tex);
+        }
+        if let (Some(from), Some((_, gate, grab, size)), Some(pos)) =
+            (sort_drag, press, pointer)
+        {
+            if gate.armed {
+                if let Some((name, cover, strategy)) = tiles.get(from) {
+                    let face = DragFloatFace {
+                        title: name.clone(),
+                        cover: cover.clone(),
+                        extra_tags: vec![strategy.clone()],
+                        ..Default::default()
+                    };
+                    let rect = drag_ghost_rect(pos, grab, size, ui.clip_rect());
+                    self.paint_drag_float(ui, rect, &face, 1);
                 }
                 if ui.input(|i| i.pointer.primary_released()) {
+                    // The placeholder seat is the drop.
+                    let target = match dragfloat_active_before_for(
+                        ui,
+                        "pick-sort-order",
+                        &dragged_ids,
+                    ) {
+                        Some(before) => before
+                            .as_ref()
+                            .and_then(|id| ids.iter().position(|r| r == id))
+                            .unwrap_or(ids.len()),
+                        None => deck_drag_target(&rects, pos),
+                    };
                     if let Some((_, draft_slot, drag)) = self.pick_sort_fields() {
                         *drag = None;
                         if let Some(draft) = draft_slot {
@@ -2123,12 +2243,29 @@ impl App {
                             }
                         }
                     }
+                    dragfloat_clear(ui, "pick-sort-order");
+                    press = None;
                 }
             }
         } else if !primary_down {
-            if let Some((_, _, drag)) = self.pick_sort_fields() {
-                *drag = None;
+            press = None;
+            if sort_drag.is_some() {
+                if let Some((_, _, drag)) = self.pick_sort_fields() {
+                    *drag = None;
+                }
+                dragfloat_clear(ui, "pick-sort-order");
             }
+        }
+        ui.data_mut(|d| d.insert_temp(press_key, press));
+        if confirm || cancel {
+            ui.data_mut(|d| {
+                d.insert_temp::<Option<(usize, LongPressGate, egui::Vec2, egui::Vec2)>>(
+                    press_key,
+                    None,
+                )
+            });
+            dragfloat_clear(ui, "pick-sort-order");
+            dragfloat_clear(ui, "pick-sort-rects");
         }
         if confirm {
             if let Some((picks, draft_slot, drag)) = self.pick_sort_fields() {
