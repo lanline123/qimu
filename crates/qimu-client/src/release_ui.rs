@@ -273,7 +273,7 @@ pub(crate) fn check_show<'a>(
     personalize: Option<&std::collections::BTreeMap<String, String>>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
-    let load = || Ok(bytes);
+    let load = move || Ok(bytes);
     check_parts(
         std::iter::once((None, &load as &dyn Fn() -> Result<&'a [u8], String>)),
         personalize,
@@ -281,8 +281,8 @@ pub(crate) fn check_show<'a>(
     )
 }
 
-fn check_parts<'a>(
-    parts: impl Iterator<Item = (Option<&'a str>, &'a dyn Fn() -> Result<&'a [u8], String>)>,
+fn check_parts<'a, 'b>(
+    parts: impl Iterator<Item = (Option<&'a str>, &'b dyn Fn() -> Result<&'a [u8], String>)>,
     personalize: Option<&std::collections::BTreeMap<String, String>>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
