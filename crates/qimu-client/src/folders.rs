@@ -216,14 +216,17 @@ impl App {
                 }
                 TreeDomain::ShowroomOrg => {
                     self.showroom.folder_anchor = Some(dbl);
+                    self.showroom.releases = None;
                     self.showroom.stack.pop_to(0);
                 }
                 TreeDomain::ShowroomLibrary => {
                     self.showroom.library_anchor = Some(dbl);
+                    self.showroom.releases = None;
                     self.showroom.stack.pop_to(0);
                 }
                 TreeDomain::ShowroomInbox => {
                     self.showroom.inbox_anchor = Some(dbl);
+                    self.showroom.releases = None;
                     self.showroom.stack.pop_to(0);
                 }
                 TreeDomain::Products => {
@@ -247,15 +250,18 @@ impl App {
                 TreeDomain::ShowroomOrg => {
                     self.showroom.folder_anchor = None;
                     self.showroom.folder_scroll = Some(selected.clone());
+                    self.showroom.releases = None;
                     self.showroom.stack.pop_to(0);
                 }
                 TreeDomain::ShowroomLibrary => {
                     self.showroom.library_anchor = None;
                     self.showroom.library_scroll = Some(selected.clone());
+                    self.showroom.releases = None;
                     self.showroom.stack.pop_to(0);
                 }
                 TreeDomain::ShowroomInbox => {
                     self.showroom.inbox_anchor = None;
+                    self.showroom.releases = None;
                     self.showroom.stack.pop_to(0);
                 }
                 TreeDomain::Products => {

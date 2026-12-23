@@ -137,6 +137,7 @@ impl App {
                 self.showroom.inbox_unsaved_only = false;
                 self.showroom.selected_card = None;
                 self.showroom.multi.clear();
+                self.showroom.releases = None;
                 self.showroom.stack.pop_to(0);
                 // Entering a zone lands on its 全部 selection
                 // (user ruling 2026-11-24).
@@ -262,6 +263,7 @@ impl App {
                     .clicked()
                     {
                         self.showroom.uni_filter = idx;
+                        self.showroom.releases = None;
                         self.showroom.stack.pop_to(0);
                     }
                 }
@@ -341,6 +343,7 @@ impl App {
                     .clicked();
                     if clicked {
                         self.showroom.share_source = idx;
+                        self.showroom.releases = None;
                         self.showroom.stack.pop_to(0);
                     }
                 }
@@ -437,6 +440,7 @@ impl App {
                     .clicked()
                     {
                         self.showroom.group_id = Some(id);
+                        self.showroom.releases = None;
                         self.showroom.stack.pop_to(0);
                     }
                 }
@@ -695,6 +699,7 @@ impl App {
             // the click returns to the wall it filters;
             // without the pop the filter changed behind the
             // detail and the user never came back (line WM).
+            self.showroom.releases = None;
             self.showroom.stack.pop_to(0);
         }
     }

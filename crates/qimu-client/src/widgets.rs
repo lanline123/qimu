@@ -71,6 +71,7 @@ pub(super) const TITLE_SECTION_SIZE: f32 = 15.0;
 pub(super) const TITLE_MINI_SIZE: f32 = 12.5;
 pub(super) const TITLE_NOTE_SIZE: f32 = 12.0;
 pub(super) const TITLE_LINE_GAP: f32 = 4.0;
+const GROUP_CONTENT_GAP: f32 = 12.0;
 
 pub(super) fn title_text(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text.into())
@@ -124,8 +125,8 @@ pub(super) fn title_note_text(text: impl Into<String>) -> egui::RichText {
 /// a sequential add_space + allocate path leaves the rule's
 /// slot to the layout's spacing arithmetic and the rendered
 /// rule drifts up onto the title row (line UK's diagnosis,
-/// group_header carries a (12, 12) spacing pin that made the
-/// drift bite there). The (gap + 1) slot is still allocated
+/// group_header now sets vertical spacing explicitly).
+/// The (gap + 1) slot is still allocated
 /// so what follows clears the rule. Returns the rule's rect.
 pub(super) fn title_rule(ui: &mut egui::Ui, title_row: egui::Rect) -> egui::Rect {
     let width = ui.available_width();
@@ -178,7 +179,7 @@ pub(super) fn group_header(
     // no caller moves; it no longer shapes the drawing.
     let _ = depth;
     let saved_spacing = ui.spacing().item_spacing;
-    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+    ui.spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
     let row = ui.horizontal(|ui| {
         let _ = ui.add(egui::Label::new(section_title_text(name)).sense(egui::Sense::click()));
         if let Some(note) = note {
@@ -204,7 +205,9 @@ pub(super) fn group_header(
     // The rule is pinned to the name row through the
     // title kit's anchored paint (title_rule).
     let row_rect = row.response.rect;
+    // The header owns the gap below its rule, independent of the parent grid.
     let line = title_rule(ui, row_rect);
+    ui.add_space(GROUP_CONTENT_GAP);
     ui.spacing_mut().item_spacing = saved_spacing;
     row_rect.union(line)
 }

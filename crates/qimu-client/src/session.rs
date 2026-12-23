@@ -1196,6 +1196,7 @@ impl App {
         }
         // Showroom navigation: back to the wall, no stale
         // selection of the previous account's items.
+        self.showroom.releases = None;
         self.showroom.stack.pop_to(0);
         self.showroom.selected_card = None;
         self.showroom.multi.clear();
