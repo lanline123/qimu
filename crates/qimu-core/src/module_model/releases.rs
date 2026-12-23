@@ -79,6 +79,15 @@ pub(super) fn add_tag(
         )
         .optional()?
     {
+        // A label that differs from the retained name is a
+        // rename of an already-published release, not a
+        // fresh naming: it must pass the same guard
+        // rename_release_tag enforces (no sibling release
+        // in a showroom this one is linked into may carry
+        // the new name), or reattach becomes a side door
+        // that silently renames a published version past
+        // that guard. Checked below, before any write.
+        let renamed = label.is_some_and(|name| name != retained.tag);
         if let Some(name) = label {
             retained.tag = name.to_owned();
         }
@@ -121,6 +130,22 @@ pub(super) fn add_tag(
                 "Tag「{}」的版本号 v{}.{}.{} 已被占用：该索引分支上已有同号版本，请先处理占用它的 Tag",
                 retained.tag, retained.number.major, retained.number.minor, retained.number.patch
             )));
+        }
+        if renamed {
+            let show_taken: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM showroom_releases a
+                 JOIN showroom_releases b ON a.showroom_id=b.showroom_id
+                 JOIN module_index_release_tags other ON other.id=b.release_id
+                 WHERE a.release_id=?1 AND b.release_id<>?1 AND other.tag=?2)",
+                params![retained.id, retained.tag],
+                |r| r.get(0),
+            )?;
+            if show_taken {
+                return Err(AddTagError::Friendly(format!(
+                    "演示中已有同名版本「{}」，请先重命名 Tag",
+                    retained.tag
+                )));
+            }
         }
         conn.execute(
             "UPDATE module_index_release_tags SET index_id=?1, tag=?2 WHERE id=?3",
