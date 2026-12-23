@@ -1348,6 +1348,18 @@ impl App {
                         self.showroom.selected_card = None;
                     }
                     self.showroom.multi.retain(|id| id != &t.id);
+                    // The history browser of a just-trashed
+                    // show must not resurface over the wall
+                    // with rows whose every action now fails.
+                    let base = t.id.split('@').next().unwrap_or(&t.id);
+                    if self
+                        .showroom
+                        .releases
+                        .as_ref()
+                        .is_some_and(|page| page.show == base)
+                    {
+                        self.showroom.releases = None;
+                    }
                 }
                 _ => {}
             }

@@ -481,3 +481,27 @@ fn showroom_title_follows_index_until_customised_and_reset() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn trashing_a_history_version_deck_bins_the_show_itself() {
+    let (root, mut s, index, first) = seed("release-trash-composite");
+    let show = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap();
+    let release = s.showroom_release_history(&show).unwrap()[0].id.clone();
+    let bin = s
+        .trash_add(
+            "showroom",
+            &format!("{show}@{release}"),
+            "主索引",
+            "演示厅",
+            "tester",
+        )
+        .unwrap();
+    assert_eq!(bin.object_id, show);
+    assert!(s.get_showroom(&show).unwrap().is_none());
+    s.trash_restore(&bin.id).unwrap();
+    assert!(s.get_showroom(&show).unwrap().is_some());
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}

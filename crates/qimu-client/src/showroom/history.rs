@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) struct ReleaseBrowser {
-    show: String,
+    pub(crate) show: String,
     title: String,
     pub(crate) rows: Vec<Value>,
     search: String,

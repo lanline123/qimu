@@ -1706,6 +1706,23 @@ impl Store {
         origin: &str,
         deleted_by: &str,
     ) -> SResult<TrashRec> {
+        // A history-version deck carries the composite
+        // show@release id; the bin overlay must name the
+        // show itself or the deck never hides (list reads
+        // hide the base id) while success is reported.
+        let object_id: &str = if kind == "showroom" {
+            match object_id.split_once('@') {
+                Some((show, release)) => {
+                    if self.get_showroom_release(show, release)?.is_none() {
+                        return Err("演示条目不存在".into());
+                    }
+                    show
+                }
+                None => object_id,
+            }
+        } else {
+            object_id
+        };
         if let Some(existing) = self.trash_find(kind, object_id)? {
             return Ok(existing);
         }
