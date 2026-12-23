@@ -1071,3 +1071,200 @@ fn one_slide_file_reuses_only_that_page_and_removing_the_entry_releases_it() {
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Remove a stored logical file's bytes -- the whole-file
+/// object and every recipe part -- leaving its rows (the
+/// recipe, the page content record) standing, exactly the
+/// state a reclaimed or lost blob leaves behind.
+fn delete_stored_blob(root: &Path, hash: &str) {
+    use rusqlite::OptionalExtension;
+    let remove = |key: &str| {
+        let path = root
+            .join("files")
+            .join(&key[..2])
+            .join(format!("{key}.bin"));
+        let _ = std::fs::remove_file(path);
+    };
+    remove(hash);
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    let recipe: Option<String> = conn
+        .query_row(
+            "SELECT recipe FROM pptx_file_recipes WHERE file_hash=?1",
+            [hash],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap();
+    if let Some(recipe) = recipe {
+        let recipe: serde_json::Value = serde_json::from_str(&recipe).unwrap();
+        if let Some(skeleton) = recipe["skeleton"].as_str() {
+            remove(skeleton);
+        }
+        if let Some(resources) = recipe["resources"].as_array() {
+            for resource in resources {
+                if let Some(part) = resource["hash"].as_str() {
+                    remove(part);
+                }
+            }
+        }
+    }
+}
+
+/// Seed a three-page formal version, then lazy-open a deck
+/// whose first page partial-matches it (single-page reuse)
+/// and whose second page is fresh. Returns the store, the
+/// seed version id, the pending id and the deck's page
+/// fingerprints in order.
+fn lazy_single_page_reuse_setup(
+    root: &Path,
+) -> (Store, String, String, Vec<String>) {
+    let mut store = Store::open(root).unwrap();
+    let seed = deck_bytes(&["甲", "乙", "丙"], None);
+    let opened = store.open_module_import(&seed, Some("zh"), "原稿").unwrap();
+    let original = store
+        .commit_module_import_new_modules(&opened, &opened.plan, &seed, "原稿", "", "")
+        .unwrap();
+    let version = original[0].1.id.clone();
+    let deck = deck_bytes(&["乙", "新一"], None);
+    let opened = store.open_module_import(&deck, Some("zh"), "摘录稿").unwrap();
+    let plan: Vec<_> = opened
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(i, page)| qimu_core::import::ImportBlockSpec {
+            name: page.title.clone(),
+            pages: vec![i],
+            lang: None,
+            form: None,
+        })
+        .collect();
+    let expected: Vec<_> = opened
+        .pages
+        .iter()
+        .map(|page| page.fingerprint.clone())
+        .collect();
+    let pending = store
+        .open_module_import_lazy_new_modules(
+            &opened, &plan, &deck, "摘录稿.pptx", "摘录稿", "", "", "", true,
+        )
+        .unwrap();
+    (store, version, pending.pending_id, expected)
+}
+
+#[test]
+fn lazy_single_page_source_deleted_mid_split_falls_back_to_fresh_module() {
+    let _guard = fault_lock();
+    let root = temp_root("single-fallback");
+    let (mut store, version, pending_id, expected) =
+        lazy_single_page_reuse_setup(&root);
+    // The reused page's source reference is deleted while
+    // the import is still splitting: completion's
+    // check_pending must fail, and the page must land
+    // fresh from the pending deck instead of being skipped
+    // under a done report.
+    let source_page = store.list_module_pages(&version, "zh").unwrap()[1].clone();
+    store
+        .delete_module_page_reference(&source_page.reference_id)
+        .unwrap();
+    let outcome = drive(&mut store, &pending_id);
+    assert!(outcome.done && !outcome.failed, "{outcome:?}");
+    let warning = outcome.index_warning.clone().unwrap_or_default();
+    assert!(warning.contains("回退新落地一页模块"), "{warning}");
+    assert!(!warning.contains("已跳过"), "{warning}");
+    // Seed module + fresh page module + fallback module.
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM modules"), 3);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_versions"), 3);
+    // The auto-index carries both pages, in deck order.
+    let index_id = outcome.index_id.clone().expect("the import still indexes");
+    let head = store
+        .get_module_index_branch_head(&index_id, "main")
+        .unwrap()
+        .unwrap();
+    let entries = store.read_module_index_entries(&head).unwrap();
+    assert_eq!(entries.len(), 2);
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    let groups: Vec<Vec<_>> = entries
+        .iter()
+        .map(|entry| {
+            qimu_core::module_model::ordered_entry_pages(&conn, entry)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.fingerprint)
+                .collect()
+        })
+        .collect();
+    drop(conn);
+    assert_eq!(groups.into_iter().flatten().collect::<Vec<_>>(), expected);
+    // The fallback module is a real landed import: counted
+    // once, and the pending record completed away.
+    let fallback_module = outcome.module_ids[0].clone();
+    assert_eq!(store.count_module_imports(&fallback_module).unwrap(), 1);
+    assert!(store.get_module_lazy_import(&pending_id).unwrap().is_none());
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn lazy_single_page_fallback_failure_parks_import_failed() {
+    let _guard = fault_lock();
+    let root = temp_root("single-fallback-failed");
+    let (mut store, version, pending_id, _expected) =
+        lazy_single_page_reuse_setup(&root);
+    let source_page = store.list_module_pages(&version, "zh").unwrap()[1].clone();
+    store
+        .delete_module_page_reference(&source_page.reference_id)
+        .unwrap();
+    // The pending deck bytes are gone too: the fallback
+    // cannot land, so the import parks in the failed state
+    // with its record kept -- never done over a lost page.
+    let deck_hash = sql_string(
+        &root,
+        "SELECT deck_hash FROM module_pending_imports",
+    );
+    delete_stored_blob(&root, &deck_hash);
+    let outcome = drive(&mut store, &pending_id);
+    assert!(!outcome.done && outcome.failed, "{outcome:?}");
+    assert!(outcome.error.contains("回退落地失败"), "{}", outcome.error);
+    let state = store
+        .get_module_lazy_import(&pending_id)
+        .unwrap()
+        .expect("the failed record is kept for disposition");
+    assert_eq!(state.state, "failed");
+    assert!(state.error.contains("回退落地失败"), "{}", state.error);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reuse_candidate_with_missing_blob_lands_fresh_instead_of_reusing() {
+    let _guard = fault_lock();
+    let root = temp_root("reuse-missing-blob");
+    let mut store = Store::open(&root).unwrap();
+    let seed = deck_bytes(&["开篇", "正文", "附录"], None);
+    let opened = store.open_module_import(&seed, Some("zh"), "源稿").unwrap();
+    let rows = store
+        .commit_module_import_new_modules(&opened, &opened.plan, &seed, "源稿", "", "")
+        .unwrap();
+    let page = store.list_module_pages(&rows[0].1.id, "zh").unwrap()[1].clone();
+    // The page's recorded content hash still stands, but
+    // its blob is gone: reuse must not land a reference to
+    // absent content.
+    delete_stored_blob(&root, &page.content_hash);
+    assert!(store.file_get(&page.content_hash).is_err());
+    let bytes = deck_bytes(&["正文"], None);
+    let opened = store.open_module_import(&bytes, Some("zh"), "摘录").unwrap();
+    let landed = store
+        .commit_module_import_new_modules(&opened, &opened.plan, &bytes, "摘录", "", "")
+        .unwrap();
+    assert_eq!(landed.len(), 1);
+    assert_ne!(landed[0].0.id, rows[0].0.id, "a fresh module landed");
+    assert!(!landed[0].4.reused);
+    assert!(landed[0].4.single_page.is_none());
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM modules"), 2);
+    // The fresh landing re-stored the fragment from the
+    // source deck: the landed page's bytes read back.
+    let landed_page = store.list_module_pages(&landed[0].1.id, "zh").unwrap()[0].clone();
+    assert!(store.file_get(&landed_page.content_hash).is_ok());
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}

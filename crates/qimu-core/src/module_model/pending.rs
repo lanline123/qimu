@@ -915,6 +915,51 @@ pub fn set_pending_import_block_language(
     Ok(())
 }
 
+/// Replace one pending block's carrier (and its page row's
+/// landing) inside the caller's transaction: the completion
+/// step's fallback for a reused single-page block whose
+/// source changed mid-import lands a fresh one-page module
+/// from the pending deck and rewrites the block to name it,
+/// in the same transaction as the landing itself. A crash
+/// after that commit re-drives completion against the new
+/// carrier -- an ordinary freshly landed block -- instead
+/// of landing a second fallback module.
+pub fn replace_pending_import_block(
+    conn: &Connection,
+    pending_id: &str,
+    block_ordinal: usize,
+    block: ModulePendingImportBlock,
+    slide_index: i64,
+    page_id: &str,
+    reference_id: &str,
+) -> rusqlite::Result<()> {
+    let mut rec = get_pending_import(conn, pending_id)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let slot = rec
+        .blocks
+        .get_mut(block_ordinal)
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    *slot = block;
+    let blocks_json = serde_json::to_string(&rec.blocks).map_err(|e| {
+        rusqlite::Error::InvalidParameterName(format!("pending import blocks: {e}"))
+    })?;
+    conn.execute(
+        "UPDATE module_pending_imports SET blocks_json=?2,updated_ms=?3 WHERE id=?1",
+        params![pending_id, blocks_json, crate::auth::now_ms()],
+    )?;
+    let version_id = rec.blocks[block_ordinal].version_id.clone();
+    let changed = conn.execute(
+        "UPDATE module_pending_import_pages \
+         SET state='landed',version_id=?3,page_id=?4,reference_id=?5 \
+         WHERE pending_id=?1 AND slide_index=?2",
+        params![pending_id, slide_index, version_id, page_id, reference_id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
 /// Record the completion step's index outcome on the pending
 /// record BEFORE the record is deleted (legacy discipline:
 /// the id is durable the moment the index exists, so a crash

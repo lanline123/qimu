@@ -1696,7 +1696,7 @@ impl Store {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut landed = Vec::with_capacity(plan.len());
         let mut placements = Vec::with_capacity(plan.len());
-        for (block, hit) in reuse::plan(&tx, opened, plan, &facts, Some(module_id))? {
+        for (block, hit) in reuse::plan(&tx, &self.root, opened, plan, &facts, Some(module_id))? {
             if let Some(hit) = hit {
                 // A same-order reuse into the named module
                 // leaves no version and no index behind —
@@ -1822,7 +1822,7 @@ impl Store {
         };
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut landed = Vec::with_capacity(plan.len());
-        for (block, hit) in reuse::plan(&tx, opened, plan, &facts, None)? {
+        for (block, hit) in reuse::plan(&tx, &self.root, opened, plan, &facts, None)? {
             if let Some(hit) = hit {
                 record_import_occurrence_tx(
                     &tx, &hit.module.id, &hit.version.id, true, filename, "", &batch_id,
@@ -2285,7 +2285,7 @@ impl Store {
             LazyTarget::NewModules { .. } => None,
             LazyTarget::ExistingModule(id) => Some(id.as_str()),
         };
-        let carriers = reuse::plan(&tx, opened, &plan, &facts, destination)?;
+        let carriers = reuse::plan(&tx, &self.root, opened, &plan, &facts, destination)?;
         let effective_plan: Vec<_> = carriers.iter().map(|(block, _)| block).collect();
         let plan_json = serde_json::to_string(&effective_plan).map_err(|e| e.to_string())?;
         for (ordinal, (block, hit)) in carriers.into_iter().enumerate() {
@@ -2876,6 +2876,139 @@ impl Store {
         Ok(outcome)
     }
 
+    /// Fallback landing for a reused single-page block whose
+    /// source version changed or vanished while the lazy
+    /// import was splitting (`reuse::check_pending` failed
+    /// at completion): the page must not be silently dropped
+    /// from the import with only a warning. The pending
+    /// record still holds the original deck bytes, so the
+    /// page is split from them and landed fresh as its own
+    /// one-page module -- born formal, occurrence recorded,
+    /// and the pending block rewritten to name the new
+    /// carrier, all in one transaction, so a crash re-drive
+    /// sees an ordinary freshly landed block and never
+    /// lands a second fallback. The fragment is always
+    /// re-split from the deck (never the standing entity's
+    /// fragment): the source that changed is exactly what
+    /// cannot be trusted, and the re-store also heals a
+    /// missing page blob. An error here (the deck bytes
+    /// themselves gone, the fingerprint gate failing) is
+    /// the caller's cue to park the import in the failed
+    /// state for disposition instead of reporting done.
+    fn lazy_fallback_single_page(
+        &mut self,
+        rec: &crate::module_model::ModulePendingImport,
+        ordinal: usize,
+    ) -> Result<
+        (
+            crate::module_model::Module,
+            crate::module_model::ModuleVersion,
+            String,
+        ),
+        String,
+    > {
+        let mut pages = rec
+            .pages
+            .iter()
+            .filter(|p| p.block_ordinal == ordinal as i64);
+        let page = pages
+            .next()
+            .ok_or_else(|| "单页复用块缺少待落地页".to_string())?
+            .clone();
+        if pages.next().is_some() {
+            return Err("单页复用块页数异常，无法回退落地".to_string());
+        }
+        let opened: ModuleImportOpened = serde_json::from_str(&rec.opened_json)
+            .map_err(|e| format!("导入打开状态无效：{e}"))?;
+        let plan: Vec<ImportBlockSpec> = serde_json::from_str(&rec.plan_json)
+            .map_err(|e| format!("导入计划无效：{e}"))?;
+        let deck_bytes = self
+            .file_get(&rec.deck_hash)
+            .map_err(|e| format!("待导入原稿字节不可读，单页无法回退落地：{e}"))?;
+        let package = Package::load(&deck_bytes)?;
+        let ctx = pptx::split_context(&package)?;
+        let single = ctx.split_one(&package, page.slide_index as usize)?;
+        let parts = pptx::slide_parts(&single)?;
+        if parts.len() != 1
+            || (pptx::page_fingerprint(&single, &parts[0].0) != page.fingerprint
+                && pptx::legacy_page_fingerprint(&single, &parts[0].0) != page.fingerprint)
+        {
+            return Err("单页回退落地校验未通过：原稿页与导入记录不一致".to_string());
+        }
+        let fragment = (
+            self.put_pptx(&single.to_bytes()?)?,
+            fragment_text_fp(&single),
+            fragment_loose_fp(&single),
+        );
+        let block_spec = plan.get(ordinal);
+        let name = block_spec
+            .map(|b| b.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| rec.stem.trim());
+        if name.is_empty() {
+            return Err("模块名不能为空，单页无法回退落地".to_string());
+        }
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let (module, draft, created_module) = if rec.target_module_id.is_empty() {
+            let (module, draft) =
+                create_module_and_draft_tx(&tx, name, &rec.group_id, &rec.folder_id)?;
+            (module, draft, true)
+        } else {
+            let module = crate::module_model::get_module(&tx, &rec.target_module_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "目标模块不存在，单页无法回退落地".to_string())?;
+            let draft = crate::module_model::create_version(
+                &tx,
+                &module.id,
+                crate::module_model::VersionKind::Draft,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            (module, draft, false)
+        };
+        let (landing_language, page_id, reference_id) = land_one_page_tx(
+            &tx,
+            &draft.id,
+            &opened,
+            page.slide_index as usize,
+            &fragment,
+            block_spec.and_then(|b| b.lang.as_deref()),
+            None,
+            false,
+            None,
+        )?;
+        let version = formalize_import_version_tx(&tx, &draft.id)?;
+        record_import_occurrence_tx(
+            &tx,
+            &module.id,
+            &version.id,
+            false,
+            &rec.filename,
+            &format!("lazy:{}:{ordinal}", rec.id),
+            &format!("lazy:{}", rec.id),
+        )?;
+        crate::module_model::replace_pending_import_block(
+            &tx,
+            &rec.id,
+            ordinal,
+            crate::module_model::ModulePendingImportBlock {
+                module_id: module.id.clone(),
+                version_id: version.id.clone(),
+                created_module,
+                reused_version: false,
+                page_order: Vec::new(),
+                single_page: None,
+                first_language: Some(landing_language.clone()),
+            },
+            page.slide_index,
+            &page_id,
+            &reference_id,
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((module, version, landing_language))
+    }
+
     /// The completion jump (design V2 §4.3): when no page is
     /// outstanding, the placeholder versions that received
     /// pages are formalized (line UJ, ruling 2026-12-06: a
@@ -2954,11 +3087,14 @@ impl Store {
         // A reused block whose version changed under the
         // import (edited / consumed / deleted mid-split)
         // degrades instead of aborting: the other blocks
-        // still formalize, the index step below builds
-        // from the version's current state or skips the
-        // block, and the pending record still completes --
+        // still formalize, a multi-page block's index entry
+        // builds from the version's current state or skips
+        // with a warning, and a single-page block falls
+        // back to a fresh landing from the pending deck --
         // never a whole-order rollback that re-fails on
-        // every resume and wedges the record forever.
+        // every resume and wedges the record forever, and
+        // never a page silently dropped under a done
+        // report.
         let mut reuse_warnings: Vec<String> = Vec::new();
         let mut degraded_reuse: std::collections::HashSet<usize> =
             std::collections::HashSet::new();
@@ -2993,15 +3129,29 @@ impl Store {
                         )?,
                         Err(error) => {
                             // A degraded reuse block did not
-                            // land as imported: no ledger row,
-                            // matching the index step below,
-                            // which skips or rebuilds it from
-                            // current state with a warning.
+                            // land as imported: no ledger row
+                            // here. A multi-page block's index
+                            // entry rebuilds from current state
+                            // or skips with a warning below; a
+                            // single-page block instead falls
+                            // back to a fresh landing from the
+                            // pending deck (below), so its
+                            // warning is written there, by the
+                            // outcome that actually happened.
+                            // When the index outcome already
+                            // stands (a crash re-drive), no
+                            // fallback runs and the generic
+                            // warning is the whole report.
                             degraded_reuse.insert(ordinal);
-                            reuse_warnings.push(format!(
-                                "复用块 {} 在导入期间发生变化（{error}），已按当前版本现状降级完成",
-                                ordinal + 1
-                            ));
+                            if block.single_page.is_none()
+                                || !rec.index_id.is_empty()
+                                || !rec.index_failure_id.is_empty()
+                            {
+                                reuse_warnings.push(format!(
+                                    "复用块 {} 在导入期间发生变化（{error}），已按当前版本现状降级完成",
+                                    ordinal + 1
+                                ));
+                            }
                         }
                     }
                     continue;
@@ -3057,6 +3207,81 @@ impl Store {
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
+        // Single-page reuse blocks whose source changed
+        // mid-split fall back to a fresh one-page landing
+        // from the pending deck, before the index build
+        // reads the blocks -- the page enters the index as
+        // the new module's entry, never a skipped block
+        // under a done report. Only while no index outcome
+        // stands: a recorded outcome already carries its
+        // entries, and re-landing would duplicate them.
+        // A fallback that itself fails parks the import in
+        // the failed state with the record kept for
+        // disposition; reporting done over a lost page is
+        // the one outcome this step must never produce.
+        let mut fallback_landings: std::collections::HashMap<
+            usize,
+            (
+                crate::module_model::Module,
+                crate::module_model::ModuleVersion,
+                String,
+            ),
+        > = std::collections::HashMap::new();
+        if rec.index_id.is_empty() && rec.index_failure_id.is_empty() {
+            let mut degraded: Vec<usize> = degraded_reuse.iter().copied().collect();
+            degraded.sort_unstable();
+            for ordinal in degraded {
+                if rec.blocks[ordinal].single_page.is_none() {
+                    continue;
+                }
+                match self.lazy_fallback_single_page(rec, ordinal) {
+                    Ok(landing) => {
+                        reuse_warnings.push(format!(
+                            "单页引用 {} 的来源在导入期间发生变化，已从原稿回退新落地一页模块",
+                            ordinal + 1
+                        ));
+                        fallback_landings.insert(ordinal, landing);
+                    }
+                    Err(error) => {
+                        let failure = format!(
+                            "单页引用 {} 的来源在导入期间发生变化，回退落地失败：{error}",
+                            ordinal + 1
+                        );
+                        crate::module_model::set_pending_import_state(
+                            &self.conn,
+                            &rec.id,
+                            "failed",
+                            &failure,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        outcome.state = "failed".to_string();
+                        outcome.failed = true;
+                        outcome.error = failure;
+                        if !reuse_warnings.is_empty() {
+                            outcome.index_warning = Some(reuse_warnings.join("；"));
+                        }
+                        return Ok(outcome);
+                    }
+                }
+            }
+            if !fallback_landings.is_empty() && rec.target_module_id.is_empty() {
+                // The outcome names the modules the import
+                // actually landed into: a fallback block's
+                // new module stands where its vanished
+                // source stood in the stale snapshot.
+                let mut ids: Vec<String> = Vec::new();
+                for (ordinal, block) in rec.blocks.iter().enumerate() {
+                    let id = fallback_landings
+                        .get(&ordinal)
+                        .map(|(module, _, _)| module.id.clone())
+                        .unwrap_or_else(|| block.module_id.clone());
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                outcome.module_ids = ids;
+            }
+        }
         if rec.index_id.is_empty() && rec.index_failure_id.is_empty() {
             let reordered = rec.blocks.iter().any(|b| !b.page_order.is_empty());
             if rec.target_module_id.is_empty() || reordered {
@@ -3088,6 +3313,29 @@ impl Store {
                     if count == 0 {
                         continue;
                     }
+                    // A single-page block that fell back to
+                    // a fresh landing enters the index as
+                    // its new one-page module (follow
+                    // latest, no single-page pin): the
+                    // stale snapshot still names the
+                    // vanished source, so this stands
+                    // before every read of it.
+                    if let Some((module, version, language)) =
+                        fallback_landings.get(&ordinal)
+                    {
+                        landed.push((
+                            module.clone(),
+                            version.clone(),
+                            1,
+                            language.clone(),
+                            ImportPlacement {
+                                reused: false,
+                                page_order: Vec::new(),
+                                single_page: None,
+                            },
+                        ));
+                        continue;
+                    }
                     // A block whose module/version vanished
                     // mid-split is skipped with a warning,
                     // like a degraded reuse block: completion
@@ -3107,6 +3355,12 @@ impl Store {
                         .filter(|language| !language.is_empty())
                         .unwrap_or_else(|| "zh".to_string());
                     let mut page_order = block.page_order.clone();
+                    // Defensive only: a degraded single-page
+                    // block reaching here without a fallback
+                    // landing (the fallback above either
+                    // landed it or parked the import failed)
+                    // must not enter the index pointing at a
+                    // source that no longer matches.
                     if block.single_page.is_some() && degraded_reuse.contains(&ordinal) {
                         reuse_warnings.push(format!("单页引用 {} 的来源已变化，已跳过该页", ordinal + 1));
                         continue;

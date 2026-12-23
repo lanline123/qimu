@@ -17,12 +17,27 @@ pub(super) struct Existing {
 
 fn longest(
     conn: &Connection,
+    root: &std::path::Path,
     opened: &ModuleImportOpened,
     facts: &[(usize, String)],
     indices: &[usize],
     target: Option<&str>,
     allow_single: bool,
+    probed: &mut std::collections::HashMap<String, bool>,
 ) -> rusqlite::Result<Option<Existing>> {
+    // A recorded content hash is not the bytes: a candidate
+    // whose blob no longer stands locally must not be
+    // reused, or the import lands a reference to absent
+    // content and reports success. Probing here sends the
+    // block down the fresh-landing road instead, whose
+    // split re-stores the fragment from the source deck.
+    // Verdicts cache per hash across the whole plan --
+    // candidates share pages, and cursors revisit them.
+    let mut blob_present = |hash: &str| -> bool {
+        if hash.is_empty() { return false; }
+        *probed.entry(hash.to_string())
+            .or_insert_with(|| crate::store_files::blob_present_locally(conn, root, hash))
+    };
     let first = indices[0];
     let language = &facts[first].1;
     let fp = &opened.pages[first].fingerprint;
@@ -52,7 +67,7 @@ fn longest(
         // complete version takes precedence over a partial match.
         if allow_single && count > 1 && fallback.is_none() && best.is_none() {
             if let Some((slot, page)) = pages.iter().enumerate()
-                .find(|(_, p)| p.fingerprint == *fp && !p.content_hash.is_empty())
+                .find(|(_, p)| p.fingerprint == *fp && blob_present(&p.content_hash))
             {
                 if let (Some(module), Some(version)) =
                     (model::get_module(conn, &mid)?, model::get_version(conn, &vid)?)
@@ -68,7 +83,7 @@ fn longest(
         if count == 0 || count > indices.len()
             || best.as_ref().is_some_and(|b| b.pages.len() > count
                 || (b.pages.len() == count && b.order.is_empty()))
-            || pages.iter().any(|p| p.fingerprint.is_empty() || p.content_hash.is_empty())
+            || pages.iter().any(|p| p.fingerprint.is_empty() || !blob_present(&p.content_hash))
         { continue; }
         // Consume each occurrence once. A/A/B cannot match A/B/B.
         let mut slots = std::collections::HashMap::<&str, std::collections::VecDeque<usize>>::new();
@@ -111,12 +126,14 @@ fn longest(
 
 pub(super) fn plan(
     conn: &Connection,
+    root: &std::path::Path,
     opened: &ModuleImportOpened,
     blocks: &[ImportBlockSpec],
     facts: &[(usize, String)],
     target: Option<&str>,
 ) -> Result<Vec<(ImportBlockSpec, Option<Existing>)>, String> {
     let mut out = Vec::new();
+    let mut probed = std::collections::HashMap::<String, bool>::new();
     // A native section is presentation metadata, not a reuse boundary.
     // Only consume adjacent positions that cover the complete version.
     if target.is_none()
@@ -125,7 +142,7 @@ pub(super) fn plan(
         let order: Vec<_> = blocks.iter().map(|b| b.pages[0]).collect();
         let mut cursor = 0;
         while cursor < order.len() {
-            let hit = longest(conn, opened, facts, &order[cursor..], None, true)
+            let hit = longest(conn, root, opened, facts, &order[cursor..], None, true, &mut probed)
                 .map_err(|e| e.to_string())?;
             let end = cursor + hit.as_ref().map_or(1, |h| h.pages.len());
             let mut block = blocks[cursor].clone();
@@ -139,7 +156,7 @@ pub(super) fn plan(
         let mut start = 0;
         let mut cursor = 0;
         while cursor < block.pages.len() {
-            let hit = longest(conn, opened, facts, &block.pages[cursor..], target, false)
+            let hit = longest(conn, root, opened, facts, &block.pages[cursor..], target, false, &mut probed)
                 .map_err(|e| e.to_string())?;
             // Explicit destination modules and hand-edited sections are
             // indivisible. A permutation belongs only to the resulting index.

@@ -180,6 +180,42 @@ impl FileReader {
     }
 }
 
+/// Whether a logical file's bytes actually stand in the
+/// local file store: the whole-file object, or every part
+/// of its recipe. A recipe row alone proves nothing -- the
+/// row survives the blobs it names -- so reuse decisions
+/// probe through here instead of trusting a recorded hash.
+/// Takes the caller's connection (a transaction's, during
+/// an import plan) and the library root, so a caller that
+/// cannot borrow the whole `Store` can still probe.
+pub(crate) fn blob_present_locally(
+    conn: &rusqlite::Connection,
+    root: &std::path::Path,
+    hash: &str,
+) -> bool {
+    if hash.is_empty() {
+        return false;
+    }
+    let present = |key: &str| {
+        let sub = if key.len() >= 2 { &key[..2] } else { "00" };
+        std::fs::metadata(root.join("files").join(sub).join(format!("{key}.bin")))
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+    };
+    let row = conn
+        .prepare_cached("SELECT recipe FROM pptx_file_recipes WHERE file_hash=?1")
+        .and_then(|mut stmt| stmt.query_row([hash], |r| r.get::<_, String>(0)).optional());
+    match row {
+        // The whole file counts as well: the read falls
+        // back to it when a part is missing.
+        Ok(Some(json)) => match Recipe::decode(&json) {
+            Ok(recipe) => present(hash) || recipe.objects().all(present),
+            Err(_) => present(hash),
+        },
+        Ok(None) => present(hash),
+        Err(_) => false,
+    }
+}
+
 // Only inspect the directory and raw payload offsets. Even deflated parts
 // can share identical encoded streams. The canonical split writer uses
 // Store, so its media and template bytes share across source encodings.
@@ -307,16 +343,7 @@ impl Store {
     }
 
     pub(crate) fn file_available_locally(&self, hash: &str) -> bool {
-        let present = |key: &str| std::fs::metadata(self.file_path(key))
-            .is_ok_and(|m| m.is_file() && m.len() > 0);
-        match self.file_reader(hash) {
-            // The whole file counts as well: the read
-            // falls back to it when a part is missing.
-            Ok(FileReader { recipe: Some(recipe), .. }) =>
-                present(hash) || recipe.objects().all(present),
-            Ok(_) => present(hash),
-            Err(_) => false,
-        }
+        blob_present_locally(&self.conn, &self.root, hash)
     }
 
     /// Replace logical roots with physical keys for GC, backup and migration.
