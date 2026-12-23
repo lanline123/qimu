@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       signed_release:
-        description: "Require successful checks for this commit and sign the release"
+        description: "正式版（检查并签名）。取消勾选可构建未签名的快速测试版"
         type: boolean
         default: true
 
@@ -36,9 +36,8 @@ jobs:
           for d in $(find vendor -name .git -printf '%h\n' 2>/dev/null | sort -r); do
             t=$(git -C "$d" log -1 --format=%ct)
             echo "pin $d -> $t"
-            git -C "$d" ls-files -z | while IFS= read -r -d '' f; do
-              touch -d "@$t" "$d/$f"
-            done
+            # Batch filenames instead of starting one touch process per file.
+            (cd "$d" && git ls-files -z | xargs -0 -r touch -d "@$t" --)
           done
 
       # 字体口径 (用户 2026-11-25 改定, 覆盖 2026-11-23 内嵌口径与
@@ -112,7 +111,8 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: qimu-build-vendor
+          # Keep the existing release cache. Staging uses a separate target directory.
+          shared-key: ${{ inputs.signed_release && 'qimu-build-vendor' || 'qimu-build-staging' }}
           cache-all-crates: true
           cache-on-failure: true
 
@@ -146,7 +146,7 @@ jobs:
       - name: Install Authenticode tooling
         if: inputs.signed_release
         run: sudo apt-get update && sudo apt-get install -y osslsigncode
-      - name: Build release, sign and checksum
+      - name: Build ${{ inputs.signed_release && 'signed release' || 'unsigned staging' }} installer and checksum
         env:
           GH_TOKEN: ${{ github.token }}
           QIMU_SIGN_REQUIRED: ${{ inputs.signed_release && '1' || '0' }}

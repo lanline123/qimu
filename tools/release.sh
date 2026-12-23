@@ -79,20 +79,32 @@ sign() {
         mv "$work/signed.exe" "$1"
     fi
 }
-cargo build "${locked_args[@]}" --release --target "$target" "${packages[@]}"
+profile=release
+installer_args=()
+if [[ $role == client && ${QIMU_RELEASE_GATE:-required} == dev &&
+      ${QIMU_SIGN_REQUIRED:-1} == 0 && ! -f "$work/signing.pfx" ]]; then
+    profile=staging
+    installer_args+=(-DQIMU_FAST_INSTALLER)
+fi
+echo "Building $role with Cargo profile $profile"
+SECONDS=0
+cargo build "${locked_args[@]}" --profile "$profile" --target "$target" "${packages[@]}"
+echo "Cargo build took ${SECONDS}s"
 mkdir -p packaging/win
 if [[ $role == client ]]; then
     cp packaging/使用说明.txt packaging/win/
 fi
 for f in "${files[@]}"; do
-    cp "target/$target/release/$f" packaging/win/
+    cp "target/$target/$profile/$f" packaging/win/
     sign "packaging/win/$f"
 done
 cp packaging/qimu.ico packaging/win/
 cd packaging
 cp "$script" "$work/installer.nsi"
 # -NOCD keeps paths relative to packaging, including server-host.ps1.
-LC_ALL=C.UTF-8 makensis -NOCD "-DVERSION=$version" "-DWIN_VERSION=$numeric" "-DBUILD_ID=$QIMU_BUILD_ID" "$work/installer.nsi"
+SECONDS=0
+LC_ALL=C.UTF-8 makensis -NOCD "${installer_args[@]}" "-DVERSION=$version" "-DWIN_VERSION=$numeric" "-DBUILD_ID=$QIMU_BUILD_ID" "$work/installer.nsi"
+echo "NSIS packaging took ${SECONDS}s"
 sign "$setup"
 sha256sum "$setup" > "$setup.sha256"
 

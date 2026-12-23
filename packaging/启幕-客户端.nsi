@@ -3,12 +3,16 @@
 ; 与服务器安装包 (启幕-服务器.nsi) 完全独立: 各自安装目录、各自卸载项,
 ; 互不捆绑, 可单独安装/升级/卸载。客户端通过「设置 → 服务器」填写
 ; 服务器地址连接任意一台启幕服务器 (含局域网自动发现)。
-;   - SetCompressor 用普通 lzma: /SOLID lzma 在 makensis 3.09 上 SIGBUS (旧包教训)。
+;   - 正式版用普通 lzma，/SOLID lzma 在 makensis 3.09 上 SIGBUS。
 ; 产物: 启幕-Setup.exe
-; 二进制来源: win\ 子目录 (windows-gnu release 构建的 qimu-client.exe + qimu.exe + 使用说明)
+; 二进制来源: win\ 子目录 (windows-gnu 构建的 qimu-client.exe + qimu.exe + 使用说明)
 
 Unicode true
+!ifdef QIMU_FAST_INSTALLER
+SetCompressor zlib
+!else
 SetCompressor lzma
+!endif
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
