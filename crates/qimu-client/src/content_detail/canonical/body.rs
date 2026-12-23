@@ -250,7 +250,7 @@ impl App {
                 .map(|lang| lang_display_name(lang))
                 .collect();
             let version_id = version.id.clone();
-            let (_, page_cell_w) = card_grid(wall_w);
+            let (page_cols, page_cell_w) = card_grid(wall_w);
             // The placeholder order (drag-float batch, user
             // ruling 2026-12-21): while a page drag stands
             // armed, the dragged references leave the wall
@@ -302,8 +302,18 @@ impl App {
             let prev_spacing = ui.spacing().item_spacing;
             ui.spacing_mut().item_spacing =
                 egui::vec2(CARD_GRID_GAP, CARD_GRID_GAP);
-            ui.horizontal_wrapped(|ui| {
-                for display_slot in page_slots.clone() {
+            // Explicit rows by the grid's column count
+            // (user report 2026-12-23 23:27: with many
+            // pages the cards below 页面缩略图 did not
+            // wrap). horizontal_wrapped decides wrapping
+            // from the scroll content's available width,
+            // which ratchets with the content itself; the
+            // standing walls chunk by card_grid columns
+            // instead, so the row break is the measured
+            // wall width's, never the content's.
+            for row in page_slots.chunks(page_cols.max(1)) {
+            ui.horizontal(|ui| {
+                for display_slot in row.iter().copied() {
                     let Some(slot) = display_slot else {
                         // The placeholder slot at the card's
                         // size; its rect rides page_rects
@@ -841,6 +851,7 @@ impl App {
                     }
                 }
             });
+            }
             ui.spacing_mut().item_spacing = prev_spacing;
             // Leave the layout rects for the next frame's
             // placeholder seat (drag-float batch).
@@ -1169,7 +1180,7 @@ impl App {
                 }
             }
         }
-        let (_, version_cell_w) = card_grid(wall_w);
+        let (version_cols, version_cell_w) = card_grid(wall_w);
         // The placeholder order (drag-float batch): while
         // a version drag stands armed on a seam seat, the
         // dragged card leaves the wall and a placeholder
@@ -1240,8 +1251,12 @@ impl App {
         let prev_spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing =
             egui::vec2(CARD_GRID_GAP, CARD_GRID_GAP);
-        ui.horizontal_wrapped(|ui| {
-            for display_idx in version_slots.clone() {
+        // Explicit rows, the page wall's caliber above:
+        // 版本管理 cards wrap by card_grid columns, not
+        // by horizontal_wrapped's content width.
+        for row in version_slots.chunks(version_cols.max(1)) {
+        ui.horizontal(|ui| {
+            for display_idx in row.iter().copied() {
                 let Some(idx) = display_idx else {
                     version_placeholder_rect = Some(
                         dragfloat_placeholder_slot(
@@ -1895,6 +1910,7 @@ impl App {
                 }
             }
         });
+        }
         // Leave the layout rects for the next frame's
         // placeholder seat (drag-float batch): display
         // order, the placeholder under the dragged id.
