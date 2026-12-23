@@ -2383,6 +2383,32 @@ impl eframe::App for App {
     /// T2 frame forwarding, part 2: the guest's input hook, exactly
     /// as DeckCraft's own desktop host forwards it.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // While a show loads, the host page stays up
+        // exactly as it was (user ruling 2026-12-23: no
+        // black screen, no loading UI) but input is frozen
+        // so the selection the click resolved cannot move
+        // under the worker and no second launch can queue.
+        // Escape (the cancel), key/button releases (so no
+        // pressed state sticks), pointer-gone and focus
+        // still pass; everything else is dropped, file
+        // drops included.
+        if self.pending_show.is_some() {
+            raw.events.retain(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    } | egui::Event::Key { pressed: false, .. }
+                        | egui::Event::PointerButton { pressed: false, .. }
+                        | egui::Event::PointerGone
+                        | egui::Event::WindowFocused(_)
+                )
+            });
+            raw.hovered_files.clear();
+            raw.dropped_files.clear();
+        }
         if let Some(h) = &mut self.view_slots.show {
             h.raw_input_hook(ctx, raw);
         }
@@ -2417,10 +2443,21 @@ impl eframe::App for App {
             ("", "")
         };
         let _perf_frame = PerfFrame::new(pv, pz);
-        // Freeze the selection and consume cancellation before any
-        // workspace hotkeys, navigation or new play clicks are handled.
-        if self.pending_show.is_some() {
-            self.poll_bar_show(ui);
+        // Consume cancellation before any workspace
+        // hotkeys, navigation or new play clicks are
+        // handled. No black screen while loading (user
+        // ruling 2026-12-23): Waiting falls through and
+        // the host page renders as it was (input frozen in
+        // the raw-input hook); Presented drew the early
+        // first frame fullscreen and owns the frame;
+        // Landed falls through so the adopted show draws
+        // in this same frame — the fullscreen command and
+        // the first picture leave together, with no blank
+        // frame between — or the host page when the
+        // landing adopted no show.
+        if self.pending_show.is_some()
+            && matches!(self.poll_bar_show(ui), present::PendingPoll::Presented)
+        {
             return;
         }
         // T2 hosted show: while the guest show is live it owns the

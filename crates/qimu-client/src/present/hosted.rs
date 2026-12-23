@@ -4,7 +4,7 @@ use crate::*;
 use super::*;
 
 mod prepare;
-pub(crate) use prepare::{PendingShow, ShowPreload};
+pub(crate) use prepare::{PendingPoll, PendingShow, ShowPreload};
 use prepare::PreparedShow;
 
 impl App {

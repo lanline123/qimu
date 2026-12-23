@@ -21,7 +21,21 @@ pub(super) struct ShowTimings {
     pub(super) check_ms: u128,
     pub(super) build_ms: u128,
     pub(super) preview_ms: u128,
+    /// Prepare-start to early first frame sent, when one
+    /// was (the start thumbnail presented while the rest
+    /// still loads). `check_ms` and `build_ms` overlap
+    /// since 2026-12-23, so the segments no longer sum to
+    /// the wall time; queue_ms stays the click-to-landing
+    /// wall.
+    pub(super) preview_ready_ms: Option<u128>,
 }
+
+/// The early first frame: the start page's cached
+/// thumbnail plus its slide size (the ratio gate), sent
+/// to the UI thread as soon as the minimal load proves
+/// the picture is the slide that will open, while the
+/// remaining pages keep loading behind it.
+pub(super) type EarlyPreview = (egui::ColorImage, (f64, f64));
 
 pub(super) struct PreparedShow {
     pub(super) doc: Arc<deckcraft_model::Presentation>,
@@ -36,16 +50,34 @@ impl PreparedShow {
     pub(super) fn build(
         models: &mut ShowModelStore,
         spec: &ShowDeckSpec,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, String> {
         let started = Instant::now();
-        let notice = crate::release_ui::check_show_spec(
-            &spec.pages,
-            spec.personalize.as_ref(),
-            cancelled,
-        )?;
-        let check_ms = started.elapsed().as_millis();
-        let (doc, build_damage) = models.build(spec, cancelled)?;
+        // Preflight and model build are independent reads
+        // of the same packages (the lazy page bytes load
+        // once, shared through their OnceLock), so they run
+        // concurrently instead of back to back
+        // (2026-12-23 load speedup). Error precedence is
+        // unchanged: a preflight refusal still reports
+        // first, exactly as the serial order did.
+        let (notice, check_ms, built, build_ms) = std::thread::scope(|scope| {
+            let check = scope.spawn(|| {
+                let t = Instant::now();
+                let notice = crate::release_ui::check_show_spec(
+                    &spec.pages,
+                    spec.personalize.as_ref(),
+                    cancelled,
+                );
+                (notice, t.elapsed().as_millis())
+            });
+            let t = Instant::now();
+            let built = models.build(spec, cancelled);
+            let build_ms = t.elapsed().as_millis();
+            let (notice, check_ms) = check.join().expect("show preflight worker panicked");
+            (notice, check_ms, built, build_ms)
+        });
+        let notice = notice?;
+        let (doc, build_damage) = built?;
         Ok(Self {
             doc,
             build_damage,
@@ -54,7 +86,7 @@ impl PreparedShow {
             preview: None,
             timings: ShowTimings {
                 check_ms,
-                build_ms: started.elapsed().as_millis() - check_ms,
+                build_ms,
                 ..Default::default()
             },
         })
@@ -92,7 +124,8 @@ impl BarShow {
         local: &local_store::LocalStore,
         models: &mut ShowModelStore,
         speculative: bool,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        on_preview: &dyn Fn(EarlyPreview),
     ) -> PreparedResult {
         let started = Instant::now();
         let spec = match &self.source {
@@ -112,13 +145,31 @@ impl BarShow {
                 let (bytes, _, snapshot) =
                     App::local_index_deck(local, id, selection, cancelled)?;
                 let read_ms = started.elapsed().as_millis();
-                let notice = crate::release_ui::check_show(&bytes, None, cancelled)?;
-                let check_ms = started.elapsed().as_millis() - read_ms;
+                // Preflight and whole-deck parse read the
+                // same assembled bytes independently; overlap
+                // them (2026-12-23 load speedup). The index
+                // road has no page fragments, so it also has
+                // no early first frame: the host page stays
+                // up until the parse lands.
+                let (notice, check_ms, loaded, build_ms) = std::thread::scope(|scope| {
+                    let check = scope.spawn(|| {
+                        let t = Instant::now();
+                        let notice = crate::release_ui::check_show(&bytes, None, cancelled);
+                        (notice, t.elapsed().as_millis())
+                    });
+                    let t = Instant::now();
+                    let loaded = deckcraft_engine::cmd::file::loaded_file("index.pptx", &bytes)
+                        .map_err(|e| e.to_string());
+                    let build_ms = t.elapsed().as_millis();
+                    let (notice, check_ms) =
+                        check.join().expect("show preflight worker panicked");
+                    (notice, check_ms, loaded, build_ms)
+                });
+                let notice = notice?;
                 if cancelled() {
                     return Ok(None);
                 }
-                let loaded = deckcraft_engine::cmd::file::loaded_file("index.pptx", &bytes)
-                    .map_err(|e| e.to_string())?;
+                let loaded = loaded?;
                 let build_damage = BuildDamage {
                     lost_slides: loaded.damaged.slides.len(),
                     import_warnings: loaded.damaged.warnings.len(),
@@ -134,8 +185,9 @@ impl BarShow {
                     timings: ShowTimings {
                         read_ms,
                         check_ms,
-                        build_ms: started.elapsed().as_millis() - read_ms - check_ms,
+                        build_ms,
                         preview_ms: 0,
+                        preview_ready_ms: None,
                     },
                 };
                 return Ok(Some(Ready {
@@ -151,8 +203,83 @@ impl BarShow {
         }
         let Some(spec) = spec else { return Ok(None) };
         let read_ms = started.elapsed().as_millis();
-        let mut prepared = PreparedShow::build(models, &spec, cancelled)?;
-        prepared.timings.read_ms = read_ms;
+        let from = clamp_start_page(self.from, spec.page_count());
+        // First frame first (user ruling 2026-12-23): as
+        // soon as the minimal load — the fragments up to
+        // the start page, which the build reuses from L1 —
+        // proves the cached start thumbnail is the slide
+        // that will open, send it to the UI thread to
+        // present fullscreen while preflight, the remaining
+        // pages and the merge keep loading behind it. No
+        // thumbnail, an unsafe start slide, or an L2 hit
+        // (landing imminent) sends nothing and the host
+        // page simply stays up until adoption. A
+        // speculative preload sends too: the picture waits
+        // in the channel and presents the frame the click
+        // adopts the still-loading preload.
+        // Preflight overlaps the gate and the build alike:
+        // it reads the same packages independently (the
+        // lazy page bytes load once, shared through their
+        // OnceLock), and its refusal still reports first,
+        // exactly as the serial order did.
+        let (prepared, early_preview) = std::thread::scope(|scope| {
+            let check = scope.spawn(|| {
+                let t = Instant::now();
+                let notice = crate::release_ui::check_show_spec(
+                    &spec.pages,
+                    spec.personalize.as_ref(),
+                    cancelled,
+                );
+                (notice, t.elapsed().as_millis())
+            });
+            let mut early_preview: Option<egui::ColorImage> = None;
+            let mut preview_ms = 0;
+            let mut preview_ready_ms = None;
+            if !cancelled() && !models.deck_cached(&spec) {
+                if let Some(slide_size) =
+                    models.start_preview_slide_size(&spec, from, cancelled)
+                {
+                    let preview_started = Instant::now();
+                    let image = spec
+                        .pages
+                        .get(from)
+                        .and_then(|page| crate::local_render::cached_show_preview(page, local));
+                    preview_ms = preview_started.elapsed().as_millis();
+                    if let Some(image) = image {
+                        let ratio = image.size[0] as f64 / image.size[1].max(1) as f64;
+                        if slide_size.1 > 0.0
+                            && (ratio - slide_size.0 / slide_size.1).abs() < 0.005
+                        {
+                            preview_ready_ms = Some(started.elapsed().as_millis());
+                            on_preview((image.clone(), slide_size));
+                            early_preview = Some(image);
+                        }
+                    }
+                }
+            }
+            let build_started = Instant::now();
+            let built = models.build(&spec, cancelled);
+            let build_ms = build_started.elapsed().as_millis();
+            let (notice, check_ms) = check.join().expect("show preflight worker panicked");
+            let prepared = notice.and_then(|notice| {
+                built.map(|(doc, build_damage)| PreparedShow {
+                    doc,
+                    build_damage,
+                    notice,
+                    started,
+                    preview: None,
+                    timings: ShowTimings {
+                        read_ms,
+                        check_ms,
+                        build_ms,
+                        preview_ms,
+                        preview_ready_ms,
+                    },
+                })
+            });
+            (prepared, early_preview)
+        });
+        let mut prepared = prepared?;
         // The speculative budgets bound package bytes, not the
         // decoded media they expand to; drop an oversized
         // prefetch instead of holding it until the click (the
@@ -168,10 +295,15 @@ impl BarShow {
         {
             return Err("show preload media budget".into());
         }
-        let from = clamp_start_page(self.from, spec.page_count());
+        // The early first frame, when sent, is also the
+        // adopted show's start preview: the same picture
+        // carries over the guest's first render with no
+        // second decode and no visual step.
+        if let Some(image) = early_preview {
+            prepared.preview = Some(image);
         // Never reveal a later animation step, a media poster or
         // unsubstituted customer fields while the renderer starts.
-        if spec.personalize.is_none()
+        } else if spec.personalize.is_none()
             && prepared.build_damage.lost_slides == 0
             && prepared
                 .doc
@@ -190,15 +322,20 @@ impl BarShow {
                 .pages
                 .get(from)
                 .and_then(|page| crate::local_render::cached_show_preview(page, local));
-            prepared.timings.preview_ms = preview_started.elapsed().as_millis();
+            prepared.timings.preview_ms += preview_started.elapsed().as_millis();
         }
         crate::perf_log(&format!(
-            "show.prepare pages={} read_ms={} check_ms={} build_ms={} preview_ms={} total_ms={} speculative={}",
+            "show.prepare pages={} read_ms={} check_ms={} build_ms={} preview_ms={} preview_ready_ms={} total_ms={} speculative={}",
             spec.page_count(),
             prepared.timings.read_ms,
             prepared.timings.check_ms,
             prepared.timings.build_ms,
             prepared.timings.preview_ms,
+            prepared
+                .timings
+                .preview_ready_ms
+                .map(|v| v as i128)
+                .unwrap_or(-1),
             started.elapsed().as_millis(),
             speculative
         ));
@@ -331,12 +468,34 @@ pub(crate) struct PendingShow {
     /// instant would count idle browsing time as queueing.
     queued_at: Instant,
     request: Arc<BarShow>,
-    /// The pending wait already took the window fullscreen
-    /// (black, no loading UI — user ruling 2026-12-23); the
-    /// landing must hand fullscreen back when no show adopts.
+    /// The early first frame already took the window
+    /// fullscreen (user ruling 2026-12-23, superseding the
+    /// black wait: no fullscreen and no black before the
+    /// first frame is ready — the host page stays up).
+    /// Only set when this wait sent the fullscreen
+    /// command; a window the user already had fullscreen
+    /// is never taken over or handed back. The landing
+    /// must return the window when no show adopts.
     entered_fullscreen: bool,
+    /// The presented early first frame, once drawn.
+    preview_texture: Option<egui::TextureHandle>,
+    preview_frame_logged: bool,
     cancelled: Arc<AtomicBool>,
     rx: mpsc::Receiver<(ShowModelStore, PreparedResult)>,
+    preview_rx: mpsc::Receiver<EarlyPreview>,
+}
+
+/// What one `poll_bar_show` frame did, for the host's
+/// frame routing: `Waiting` renders the host page as it
+/// was (no loading UI, no black), `Presented` drew the
+/// early first frame fullscreen and owns the frame,
+/// `Landed` finished preparation — the caller draws the
+/// adopted show in this same frame, or the host page
+/// when the landing adopted none.
+pub(crate) enum PendingPoll {
+    Waiting,
+    Presented,
+    Landed,
 }
 
 impl Drop for PendingShow {
@@ -584,25 +743,23 @@ impl App {
         ctx.request_repaint();
     }
 
-    pub(crate) fn poll_bar_show(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn poll_bar_show(&mut self, ui: &mut egui::Ui) -> PendingPoll {
         let Some(mut pending) = self.pending_show.take() else {
-            return;
+            return PendingPoll::Waiting;
         };
         let ctx = ui.ctx().clone();
-        // No loading screen (user ruling 2026-12-23): the click
-        // goes straight to a fullscreen black frame and the
-        // first slide replaces it when preparation lands. No
-        // spinner, no text, no cancel button; Escape still
-        // cancels the wait. Presenter mode shares this seat, so
-        // its audience window behaves identically.
-        if !pending.entered_fullscreen
-            && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-            pending.entered_fullscreen = true;
-        }
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+        // No black screen, no loading UI (user ruling
+        // 2026-12-23, superseding the fullscreen-black
+        // wait): while preparation runs, this poll draws
+        // nothing and the host page renders exactly as it
+        // was; the window switches to fullscreen only in
+        // the frame the first picture — the early start
+        // thumbnail, or the adopted guest itself — is
+        // drawn. Escape cancels the wait throughout.
+        // Presenter mode shares this seat: the audience
+        // window is this root window, so it likewise keeps
+        // the host page until the first frame, and the
+        // presenter window opens at adoption as before.
         // The receiver belongs only to this opening. A cancelled worker
         // cannot start playback, even after an immediate retry.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -610,7 +767,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             ctx.request_repaint();
-            return;
+            return PendingPoll::Waiting;
         }
         let result = match pending.rx.try_recv() {
             Ok((models, result)) => {
@@ -618,22 +775,67 @@ impl App {
                 result
             }
             Err(mpsc::TryRecvError::Empty) => {
+                // Still loading. Present the early first
+                // frame the moment it exists; until then
+                // leave the host page up.
+                if pending.preview_texture.is_none() {
+                    if let Ok((image, _slide_size)) = pending.preview_rx.try_recv() {
+                        pending.preview_texture = Some(ctx.load_texture(
+                            "show-first-frame",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                let Some(texture) = pending.preview_texture.clone() else {
+                    self.pending_show = Some(pending);
+                    // The worker repaints on preview and on
+                    // landing; the slow beat only guards a
+                    // lost wakeup and keeps host animation
+                    // alive under the frozen input.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    return PendingPoll::Waiting;
+                };
+                if !pending.entered_fullscreen
+                    && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                    pending.entered_fullscreen = true;
+                }
+                if !pending.preview_frame_logged {
+                    pending.preview_frame_logged = true;
+                    crate::perf_log(&format!(
+                        "show.preview_frame ms_since_click={}",
+                        pending.queued_at.elapsed().as_millis()
+                    ));
+                }
+                let full = ui.max_rect();
+                ui.painter().rect_filled(full, 0, egui::Color32::BLACK);
+                // Stretch to fill, same as the live show.
+                ui.painter().image(
+                    texture.id(),
+                    full,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
                 self.pending_show = Some(pending);
-                return;
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                return PendingPoll::Presented;
             }
             Err(mpsc::TryRecvError::Disconnected) => Err(crate::tr("放映准备线程已退出").into()),
         };
         ctx.request_repaint();
         self.finish_pending(pending, result, Some(ui));
+        PendingPoll::Landed
     }
 
     /// Land a finished preparation: adopt, retry a speculative
     /// failure without its budgets, or fall back whole-deck.
-    /// Shared by the loading-screen poll and the click frame's
+    /// Shared by the pending poll and the click frame's
     /// ready-preload fast path, so both land identically.
     fn finish_pending(
         &mut self,
-        pending: PendingShow,
+        mut pending: PendingShow,
         result: PreparedResult,
         ui: Option<&egui::Ui>,
     ) {
@@ -649,15 +851,20 @@ impl App {
                     request.mode,
                     request.from,
                 );
-                // The retry inherits the black fullscreen wait;
-                // exiting and re-entering would flash the desktop.
-                if pending.entered_fullscreen {
-                    if let Some(next) = self.pending_show.as_mut() {
-                        next.entered_fullscreen = true;
-                    } else if self.view_slots.show.is_none() {
-                        if let Some(ctx) = &self.egui_ctx {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                        }
+                // The retry inherits a presented first frame
+                // whole — picture and fullscreen ownership —
+                // so a speculative failure behind the picture
+                // never flashes the host page or the desktop.
+                // Without a presented frame the host page
+                // simply stays up through the retry.
+                if let Some(next) = self.pending_show.as_mut() {
+                    next.entered_fullscreen = pending.entered_fullscreen;
+                    next.preview_texture = pending.preview_texture.take();
+                    next.preview_frame_logged = pending.preview_frame_logged;
+                    next.queued_at = pending.queued_at;
+                } else if pending.entered_fullscreen && self.view_slots.show.is_none() {
+                    if let Some(ctx) = &self.egui_ctx {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     }
                 }
                 return;
@@ -692,9 +899,10 @@ impl App {
                     // from without an env switch. First-frame
                     // render rides the perf log (show.first_frame).
                     startup_log(&format!(
-                        "show.start pages={pages} preload={} queue_ms={queue_ms} read_ms={} check_ms={} build_ms={} preview_ms={} adopt_ms={adopt_ms}",
+                        "show.start pages={pages} preload={} queue_ms={queue_ms} read_ms={} check_ms={} build_ms={} preview_ms={} preview_ready_ms={} adopt_ms={adopt_ms}",
                         if preload_hit { "hit" } else { "miss" },
-                        t.read_ms, t.check_ms, t.build_ms, t.preview_ms
+                        t.read_ms, t.check_ms, t.build_ms, t.preview_ms,
+                        t.preview_ready_ms.map(|v| v as i128).unwrap_or(-1)
                     ));
                 }
             }
@@ -711,9 +919,10 @@ impl App {
             }
             Ok(false) => request.fallback(self, ui),
         }
-        // The black wait took fullscreen before any show existed;
-        // if the landing (or its fallback) adopted no show, give
-        // the window back instead of stranding it fullscreen.
+        // The early first frame took fullscreen before any
+        // show existed; if the landing (or its fallback)
+        // adopted no show, give the window back instead of
+        // stranding it fullscreen on a stale picture.
         if pending.entered_fullscreen && self.view_slots.show.is_none() {
             if let Some(ctx) = &self.egui_ctx {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -733,6 +942,7 @@ impl PendingShow {
         let request = Arc::new(request);
         let work = request.clone();
         let (tx, rx) = mpsc::channel();
+        let (preview_tx, preview_rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         // tr() reads a thread-local UI-language flag; carry the
@@ -746,7 +956,14 @@ impl PendingShow {
                 let cancelled = || stop.load(Ordering::Relaxed);
                 // Overlap the first installed-font catalog scan with I/O.
                 deckcraft_fonts::FontDb::global().scan_in_background();
-                let result = work.prepare(&local, &mut models, speculative, &cancelled);
+                let on_preview = |preview: EarlyPreview| {
+                    if !stop.load(Ordering::Relaxed) {
+                        let _ = preview_tx.send(preview);
+                        ctx.request_repaint();
+                    }
+                };
+                let result =
+                    work.prepare(&local, &mut models, speculative, &cancelled, &on_preview);
                 if !cancelled() {
                     let _ = tx.send((models, result));
                     ctx.request_repaint();
@@ -759,6 +976,9 @@ impl PendingShow {
             speculative,
             preload_hit: false,
             entered_fullscreen: false,
+            preview_texture: None,
+            preview_frame_logged: false,
+            preview_rx,
             queued_at: Instant::now(),
         })
     }

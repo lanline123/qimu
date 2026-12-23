@@ -288,7 +288,7 @@ fn check_parts<'a: 'b, 'b>(
 ) -> Result<String, String> {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::{Mutex, OnceLock};
-    use qimu_core::pptx::{Package, IntegrityScope, slides, integrity_issues};
+    use qimu_core::pptx::{slide_parts, Package};
     // Cache the field names, never their values. Each opening must recheck
     // the current profile, even when the underlying slide hasn't changed.
     #[derive(Clone)]
@@ -317,9 +317,16 @@ fn check_parts<'a: 'b, 'b>(
         } else {
             let bytes = load()?;
             let pkg = Package::load(bytes).map_err(|e| format!("第 {} 项读取失败：{e}", pos + 1))?;
-            if slides(&pkg)?.is_empty() { return Err(format!("第 {} 项缺少幻灯片", pos + 1)); }
-            if let Some(issue) = integrity_issues(&pkg, IntegrityScope::Structural).into_iter()
-                .find(|issue| issue.check == "relationships") {
+            // slide_parts, not slides(): the gate only asks
+            // whether any slide exists, and slides() also
+            // fingerprints every slide (a SHA-256 walk over
+            // its whole reference chain) per page per cold
+            // launch (2026-12-23 load speedup). Same errors,
+            // same emptiness. Likewise only the
+            // relationships family is gated on, so only it
+            // runs — not the full structural scope.
+            if slide_parts(&pkg)?.is_empty() { return Err(format!("第 {} 项缺少幻灯片", pos + 1)); }
+            if let Some(issue) = qimu_core::pptx::relationship_issues(&pkg).into_iter().next() {
                 return Err(format!("第 {} 项缺少页面或媒体资源，请修复后重试：{}", pos + 1, issue.detail));
             }
             let mut found = BTreeSet::new();

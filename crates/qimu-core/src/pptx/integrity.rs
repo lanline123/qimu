@@ -111,6 +111,20 @@ pub fn integrity_issues(pkg: &Package, scope: IntegrityScope) -> Vec<IntegrityIs
     issues
 }
 
+/// Only the relationships family (every non-external
+/// relationship target exists) — the one family the show
+/// preflight gates on. Running the whole structural scope
+/// there also paid content-type coverage and an XML parse
+/// of every part per page, for findings the caller then
+/// filtered away (2026-12-23 load speedup). The issues
+/// are the same objects, in the same order, that
+/// `integrity_issues(.., Structural)` interleaves.
+pub fn relationship_issues(pkg: &Package) -> Vec<IntegrityIssue> {
+    let mut issues = Vec::new();
+    check_relationship_targets(pkg, &mut issues);
+    issues
+}
+
 /// The checker's findings as plain messages, in family order —
 /// the shape `structural_errors` and the export gate consume.
 pub fn integrity_errors(pkg: &Package, scope: IntegrityScope) -> Vec<String> {

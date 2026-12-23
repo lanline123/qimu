@@ -346,22 +346,11 @@ impl ShowModelStore {
             return Ok((pres, dmg));
         }
         // Resolve every page to its imported fragment (L1).
+        let resolved = self.resolve_fragments(&spec.pages, cancelled)?;
         let mut frags: Vec<Arc<PageFragment>> = Vec::with_capacity(spec.pages.len());
         let mut kept: Vec<usize> = Vec::new();
         let mut damage = BuildDamage::default();
-        for (pos, page) in spec.pages.iter().enumerate() {
-            if cancelled() { return Err(crate::tr("放映已取消").into()); }
-            let frag = match self.l1_get(&page.fp) {
-                Some(f) => {
-                    self.stats.l1_hits += 1;
-                    f
-                }
-                None => {
-                    self.stats.l1_misses += 1;
-                    let f = import_page(page)?;
-                    self.l1_put(page.fp.clone(), f)
-                }
-            };
+        for (pos, frag) in resolved.into_iter().enumerate() {
             damage.import_warnings += frag.warnings;
             if frag.lost > 0 {
                 // The importer could not read this page's
@@ -417,6 +406,164 @@ impl ShowModelStore {
             t0.elapsed().as_millis()
         ));
         Ok((pres, damage))
+    }
+
+    /// Whether `build` would answer from L2 at once; the
+    /// early first-frame preview is pointless then (the
+    /// landing is already imminent) and its gate imports
+    /// would only delay it.
+    pub fn deck_cached(&self, spec: &ShowDeckSpec) -> bool {
+        let key = spec.deck_key();
+        self.l2.iter().any(|(k, _, _)| *k == key)
+    }
+
+    /// First-frame gate (user ruling 2026-12-23, supersedes
+    /// the black wait): may the start page's cached
+    /// thumbnail be presented fullscreen while the rest of
+    /// the deck still loads? Returns the start slide's size
+    /// when yes. The minimal load is the fragments up to
+    /// the start page — they are build work anyway and stay
+    /// in L1 for the merge — because a lost page before the
+    /// start would shift which slide actually opens, and
+    /// the start slide itself must render exactly as the
+    /// thumbnail shows it: no animation step, transition,
+    /// media poster, GIF or personalized substitution may
+    /// be waiting behind the picture. Anything else keeps
+    /// the host page up until the guest adopts.
+    pub fn start_preview_slide_size(
+        &mut self,
+        spec: &ShowDeckSpec,
+        from: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<(f64, f64)> {
+        if spec.personalize.is_some() || spec.pages.is_empty() {
+            return None;
+        }
+        let from = from.min(spec.pages.len() - 1);
+        let frags = self.resolve_fragments(&spec.pages[..=from], cancelled).ok()?;
+        if frags.iter().any(|f| f.lost > 0) {
+            return None;
+        }
+        let start = &frags[from].pres;
+        let slide = start.slides.first()?;
+        if start.slides.len() != 1
+            || !slide.animations.is_empty()
+            || slide.transition.is_some()
+            || !deckcraft_ui_egui::media::slide_media(start, 0).is_empty()
+            || start
+                .media
+                .iter()
+                .any(|m| m.content_type.eq_ignore_ascii_case("image/gif"))
+        {
+            return None;
+        }
+        Some((start.slide_size.width, start.slide_size.height))
+    }
+
+    /// Resolve pages to imported fragments, in page order.
+    /// L1 hits answer at once; misses import on scoped
+    /// worker threads (2026-12-23 load speedup: the cold
+    /// build's dominant segment is the per-page package
+    /// read + import, and the pages are independent —
+    /// `import_report` is a pure function of the package
+    /// bytes, the wrapper holds no globals, and the
+    /// compiler's Send/Sync bounds on the shared page and
+    /// the returned fragment are the thread-safety proof
+    /// available here). Repeated pages import once. L1
+    /// insertion stays in page order so eviction order is
+    /// unchanged, successful imports are cached even when
+    /// a sibling fails, and the error returned is the
+    /// first failing page's, exactly as the serial walk
+    /// reported it.
+    fn resolve_fragments(
+        &mut self,
+        pages: &[SpecPage],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Arc<PageFragment>>, String> {
+        let mut slots: Vec<Option<Arc<PageFragment>>> = vec![None; pages.len()];
+        let mut misses: Vec<&SpecPage> = Vec::new();
+        let mut miss_seen: HashMap<&str, ()> = HashMap::new();
+        for (pos, page) in pages.iter().enumerate() {
+            if cancelled() {
+                return Err(crate::tr("放映已取消").into());
+            }
+            if let Some(frag) = self.l1_get(&page.fp) {
+                self.stats.l1_hits += 1;
+                slots[pos] = Some(frag);
+            } else if miss_seen.insert(page.fp.as_str(), ()).is_some() {
+                // Same page again in one deck: the serial
+                // walk counted the repeat as an L1 hit.
+                self.stats.l1_hits += 1;
+            } else {
+                self.stats.l1_misses += 1;
+                misses.push(page);
+            }
+        }
+        if misses.is_empty() {
+            return Ok(slots.into_iter().map(Option::unwrap).collect());
+        }
+        if cancelled() {
+            return Err(crate::tr("放映已取消").into());
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        let imported: Vec<Result<Arc<PageFragment>, String>> =
+            if misses.len() < 4 || workers < 2 {
+                misses.iter().map(|page| import_page(page)).collect()
+            } else {
+                // Strided assignment: page costs vary with
+                // media weight, and neighbours in a deck
+                // tend to resemble each other.
+                let mut out: Vec<Option<Result<Arc<PageFragment>, String>>> =
+                    (0..misses.len()).map(|_| None).collect();
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..workers)
+                        .map(|w| {
+                            let misses = &misses;
+                            scope.spawn(move || {
+                                (w..misses.len())
+                                    .step_by(workers)
+                                    .map(|i| (i, import_page(misses[i])))
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    for handle in handles {
+                        for (i, result) in
+                            handle.join().expect("show page import worker panicked")
+                        {
+                            out[i] = Some(result);
+                        }
+                    }
+                });
+                out.into_iter().map(Option::unwrap).collect()
+            };
+        let mut first_error: Option<String> = None;
+        let mut by_fp: HashMap<&str, Arc<PageFragment>> = HashMap::new();
+        for (page, result) in misses.iter().zip(imported) {
+            match result {
+                Ok(frag) => {
+                    let frag = self.l1_put(page.fp.clone(), frag);
+                    by_fp.insert(page.fp.as_str(), frag);
+                }
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        for (pos, page) in pages.iter().enumerate() {
+            if slots[pos].is_none() {
+                slots[pos] = by_fp.get(page.fp.as_str()).cloned();
+            }
+        }
+        Ok(slots.into_iter().map(Option::unwrap).collect())
     }
 
     /// Merge another store's cached models into this one

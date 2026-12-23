@@ -26,7 +26,9 @@ use editor_extended::{
     replace_element_fill, reset_run_style, set_line_color, span_at, valid_rgb,
 };
 pub use editor_extended::{append_blank_slides, editor_preset_allowed, NewSlideElement};
-pub use integrity::{integrity_errors, integrity_issues, IntegrityIssue, IntegrityScope};
+pub use integrity::{
+    integrity_errors, integrity_issues, relationship_issues, IntegrityIssue, IntegrityScope,
+};
 
 use craft_xml::{El, Local, Node};
 use serde::{Deserialize, Serialize};
