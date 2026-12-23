@@ -625,6 +625,23 @@ impl App {
                     _ => {}
                 }
             }
+            if on_index {
+                let detail = self.index.canonical_selected_id.is_some();
+                let editable = !detail || (self.index.history().is_none()
+                    && !self.index.viewing_pins() && self.index.canonical_compare.is_none());
+                if icons.tool(ui, ChromeIcon::Tag, "打 Tag", fix_ready && editable, false, true).clicked() {
+                    if let Some(index_id) = &fix_target {
+                        let branch = if detail { self.index.canonical_branch.as_str() } else { "main" };
+                        let body = serde_json::json!({"branch": branch});
+                        self.msg = match self.call_work("POST", &format!("/v1/module-indexes/{index_id}/tags"), Some(body)) {
+                            Ok(v) if v["tag"].is_string() => format!("已创建历史版本 {}", s(&v, "tag")),
+                            Ok(_) => "未确认 Tag 创建结果，请刷新提交图".into(),
+                            Err(e) => e,
+                        };
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
             let mut merge_version_pick: Option<String> = None;
             let merge = icons.tool(
                 ui,

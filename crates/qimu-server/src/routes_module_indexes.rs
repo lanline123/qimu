@@ -472,6 +472,20 @@ pub(crate) async fn compare_module_index_commits_v2(
     Ok(Json(json!({ "diff": diff })))
 }
 
+pub(crate) async fn tag_module_index_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+    Json(req): Json<Value>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "publish")?;
+    let tag = st.store.lock().unwrap().tag_index_commit(
+        &index_id, req["branch"].as_str(), req["commit_id"].as_str(), req["tag"].as_str(),
+    ).map_err(bad)?;
+    Ok(Json(json!(tag)))
+}
+
 pub(crate) async fn set_module_index_pins_v2(
     State(st): State<St>,
     headers: HeaderMap,

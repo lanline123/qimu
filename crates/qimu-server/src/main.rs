@@ -817,6 +817,7 @@ async fn run_server() {
         .route("/v1/module-indexes/:index_id", get(get_module_index_v2).put(update_module_index_v2).delete(delete_module_index_v2))
         .route("/v1/module-indexes/:index_id/restore", post(restore_module_index_v2))
         .route("/v1/module-indexes/:index_id/purge", post(purge_module_index_v2))
+        .route("/v1/module-indexes/:index_id/tags", post(tag_module_index_v2))
         .route("/v1/module-indexes/:index_id/commit-graph", get(module_index_commit_graph_v2))
         .route("/v1/module-indexes/:index_id/branches", get(list_module_index_branches_v2).post(create_module_index_branch_v2))
         .route("/v1/module-indexes/:index_id/branches/:branch", get(get_module_index_branch_v2))

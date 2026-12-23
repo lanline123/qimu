@@ -158,9 +158,9 @@ impl App {
             empty_note(
                 ui,
                 if graph["commit_actions"] == true {
-                    "暂无已打 Tag 的版本。请返回提交列表，选择「打 Tag 发布」。"
+                    "暂无已打 Tag 的版本。请返回提交列表，选择「打 Tag」。"
                 } else {
-                    "暂无已打 Tag 的版本。当前服务端版本不支持打 Tag 发布，请升级服务端后再试。"
+                    "暂无已打 Tag 的版本。当前服务端版本不支持打 Tag，请升级服务端后再试。"
                 },
             );
             return;
@@ -529,9 +529,9 @@ impl App {
             return empty_note(
                 ui,
                 if graph["commit_actions"] == true {
-                    "暂无已打 Tag 的版本。可在上方选择「打 Tag 发布」。"
+                    "暂无已打 Tag 的版本。可在上方选择「打 Tag」。"
                 } else {
-                    "暂无已打 Tag 的版本。当前服务端版本不支持打 Tag 发布，请升级服务端后再试。"
+                    "暂无已打 Tag 的版本。当前服务端版本不支持打 Tag，请升级服务端后再试。"
                 },
             );
         }
@@ -727,7 +727,7 @@ impl App {
     ) {
         let draft_key = key.with(("new-tag", &self.index.canonical_branch));
         let mut draft = ui.data_mut(|d| d.get_temp::<(String, String)>(draft_key));
-        ui.menu_button("打 Tag 发布", |ui| {
+        ui.menu_button("打 Tag", |ui| {
             let mut any = false;
             egui::ScrollArea::vertical()
                 .max_height(300.0)
@@ -767,7 +767,7 @@ impl App {
             short_id(&id),
             s(row, "message")
         ));
-        ui.weak("确认后将此提交发布到钉板并保留现有发布策略。发布后标签不能修改。");
+        ui.weak("为此提交创建历史版本，保留当前钉板和演示。");
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
             ui.add(
@@ -776,23 +776,23 @@ impl App {
                     .char_limit(32),
             );
             if ui
-                .add_enabled(!text.trim().is_empty(), egui::Button::new("确认发布"))
+                .add_enabled(!text.trim().is_empty(), egui::Button::new("创建历史版本"))
                 .clicked()
             {
                 let body = json!({"commit_id":id,"tag":text.trim()});
                 match self.call_work(
                     "POST",
-                    &format!("/v1/module-indexes/{index_id}/pins"),
+                    &format!("/v1/module-indexes/{index_id}/tags"),
                     Some(body),
                 ) {
-                    Ok(v) if canonical_publish_response_ok(&v, &id, None) => {
+                    Ok(v) if v["commit_id"] == id && v["tag"] == text.trim() => {
                         close = true;
-                        self.msg = format!("已发布标签 {}", text.trim());
+                        self.msg = format!("已创建历史版本 {}", text.trim());
                         ui.data_mut(|d| d.insert_temp(refresh_key, true));
                         ui.ctx().request_repaint();
                     }
-                    Ok(_) => self.msg = "发布结果未确认，请刷新核对".into(),
-                    Err(e) => self.msg = format!("发布失败：{e}"),
+                    Ok(_) => self.msg = "创建结果未确认，请刷新核对".into(),
+                    Err(e) => self.msg = format!("创建失败：{e}"),
                 }
             }
             if btn_default(ui, "取消").clicked() {

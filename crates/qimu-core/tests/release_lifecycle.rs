@@ -188,3 +188,18 @@ fn old_tag_schema_migrates_without_changing_entries_or_names() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn tag_only_leaves_pins_and_showroom_untouched() {
+    let (root, mut s, index, first) = seed("tag-only");
+    let tag = s.tag_index_commit(&index, Some("main"), None, None).unwrap();
+    assert_eq!(tag.commit_id, first);
+    assert_eq!(tag.tag, "v1.0.0");
+    assert!(s.tag_index_commit(&index, None, Some(&first), None).is_err());
+    assert!(s.list_module_index_pins(&index).unwrap().is_none());
+    assert!(s.list_showroom(None).unwrap().is_empty());
+    let show = s.publish_local_release(&index, "main", &first, "tester").unwrap();
+    assert_eq!(s.showroom_release_history(&show).unwrap()[0].id, tag.id);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}

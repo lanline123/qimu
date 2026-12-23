@@ -134,6 +134,60 @@ pub(super) fn migrate_tags(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 impl Store {
+    /// Tag an explicit history commit or the current head. Never publish
+    /// pending page revisions, change the pin board or create a showroom row.
+    pub fn tag_index_commit(
+        &mut self,
+        index: &str,
+        branch: Option<&str>,
+        commit: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<ReleaseTag, String> {
+        let tx = self.conn.transaction().map_err(db)?;
+        ensure_index_active(&tx, index).map_err(db)?;
+        let (branch, commit) = match (branch, commit) {
+            (Some(branch), None) => (
+                branch.to_string(),
+                get_index_branch_head(&tx, index, branch)
+                    .map_err(db)?
+                    .ok_or("当前分支没有已保存的提交")?,
+            ),
+            (None, Some(id)) => {
+                let c = get_index_commit(&tx, id)
+                    .map_err(db)?
+                    .filter(|c| c.index_id == index)
+                    .ok_or("提交不属于当前索引")?;
+                (c.branch, c.id)
+            }
+            _ => return Err("请选择分支或历史提交".into()),
+        };
+        let label = label.map(str::trim);
+        if label.is_some_and(|s| {
+            s.is_empty() || s.chars().count() > 32 || s.chars().any(char::is_control)
+        }) {
+            return Err("标签须为 1 至 32 个字符，不能包含控制字符".into());
+        }
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT tag FROM module_index_release_tags WHERE commit_id=?1 AND branch=?2",
+                params![commit, branch],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db)?
+        {
+            return Err(format!("当前提交已有 Tag {existing}"));
+        }
+        let tag = add_tag(&tx, index, &branch, &commit, label, false).map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(ref err, _) if err.extended_code == 2067 => {
+                "标签名或版本号已使用".to_string()
+            }
+            _ => db(e),
+        })?;
+        tx.commit().map_err(db)?;
+        Ok(tag)
+    }
+
     pub fn showroom_release_history(&self, showroom: &str) -> Result<Vec<ReleaseTag>, String> {
         let mut stmt = self
             .conn
@@ -266,10 +320,13 @@ impl Store {
     }
 
     pub fn has_local_release(&self, id: &str) -> Result<bool, String> {
-        self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM showroom_releases WHERE release_id=?1)",
-            [id], |row| row.get(0),
-        ).map_err(db)
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM showroom_releases WHERE release_id=?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(db)
     }
 
     pub fn local_release_title(
