@@ -3,27 +3,21 @@
 use super::*;
 
 fn version_card_tags(version: &CanonicalVersion, requested: &str, in_use: bool) -> CardTags {
-    let mut groups: Vec<_> = version.languages.iter().map(|group| {
+    // A version can carry both a language name and its code. Count each
+    // returned record once, even when both spellings share a display chip.
+    let mut groups = std::collections::BTreeMap::new();
+    for group in &version.languages {
         let code = card_lang_code(&group.language);
-        let count = version.page_counts.iter().find(|(lang, _)| card_lang_code(lang) == code)
-            .map(|(_, n)| *n as i64);
-        (code, count)
-    }).collect();
-    groups.sort_by(|a,b| a.0.cmp(&b.0));
-    // Groups stored under alias spellings (zh / 中文） normalize to
-    // one identity: merge, or the card repeats the language chip.
-    let mut merged: Vec<(String, Option<i64>)> = Vec::new();
-    for (code, count) in groups {
-        match merged.iter_mut().find(|(c, _)| *c == code) {
-            Some((_, total)) => *total = match (*total, count) {
-                (Some(a), Some(b)) => Some(a + b),
-                (Some(a), None) => Some(a),
-                (None, other) => other,
-            },
-            None => merged.push((code, count)),
+        if !code.is_empty() {
+            groups.insert(code, None);
         }
     }
-    let groups = merged;
+    for (language, count) in &version.page_counts {
+        if let Some(total) = groups.get_mut(&card_lang_code(language)) {
+            *total.get_or_insert(0_i64) += *count as i64;
+        }
+    }
+    let groups: Vec<_> = groups.into_iter().collect();
     let want = card_lang_code(requested);
     // Unknown counts during loading are not evidence of an empty translation.
     let empty = groups.is_empty() || groups.iter().all(|(_, n)| *n == Some(0));
@@ -2889,6 +2883,22 @@ impl App {
         // the body cost so the call can be revisited with
         // numbers.
         wall_perf_log("#31", total_cards, rendered_cards, perf_started);
+    }
+}
+
+#[test]
+fn language_aliases_count_every_page_group_once() {
+    let mut version = canonical_version_from(&json!({"kind":"formal","number":"1.0.0"}));
+    version.languages = ["中文", "zh", "en"].into_iter().map(|language| CanonicalLanguage {
+        language: language.into(), page_group_id: language.into(),
+    }).collect();
+    version.page_counts = vec![("中文".into(), 0), ("zh".into(), 3), ("en".into(), 0)];
+    for _ in 0..2 {
+        let tags = version_card_tags(&version, "中文", false);
+        assert!(!tags.missing && !tags.empty);
+        assert_eq!(tags.lang_pages, [("en".to_owned(), Some(0)), ("zh".to_owned(), Some(3))]);
+        assert!(version_card_tags(&version, "en", false).missing);
+        version.page_counts.reverse();
     }
 }
 

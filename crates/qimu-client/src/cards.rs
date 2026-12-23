@@ -1997,6 +1997,37 @@ mod standard_card_tests {
     }
 
     #[test]
+    fn fallback_chips_fit_the_minimum_card_after_language_switches() {
+        let ctx = egui::Context::default();
+        let entries = [json!({"language":"中文"})];
+        for requested in ["en", "zh", "ja"] {
+            let tags = CardTags::for_entries(&entries, requested);
+            let mut bounds = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(CARD_MIN_WIDTH - 2.0 * CARD_STROKE_W);
+                egui::Frame::NONE.inner_margin(CARD_PADDING).show(ui, |ui| {
+                    bounds = ui.max_rect();
+                    card_tag_row_with_link(ui, &tags, "v1.0.0", |_| {});
+                });
+            });
+            output.textures_delta.clear();
+            let mut painted = Vec::new();
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(bounds.intersect(shape.clip_rect).contains_rect(rect));
+                    painted.push(text.galley.text().to_owned());
+                }
+            }
+            let mut expected = vec!["v1.0.0".to_owned()];
+            if requested != "zh" {
+                expected.extend([lang_display_name("zh"), tr("缺译").to_owned()]);
+            }
+            assert_eq!(painted, expected);
+        }
+    }
+
+    #[test]
     fn all_card_variants_keep_the_same_frame_dimensions() {
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
