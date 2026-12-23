@@ -203,3 +203,41 @@ fn tag_only_leaves_pins_and_showroom_untouched() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn local_publish_refuses_missing_module_by_name() {
+    let (root, s, index, first) = seed("release-missing");
+    drop(s);
+    // One surviving entry plus one entry whose module was
+    // purged: the old code froze the survivor alone.
+    let db = Connection::open(root.join("qimu.db")).unwrap();
+    db.execute(
+        "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+         SELECT commit_id,position+1,module_id,version_id,language,policy_json,entry_json
+         FROM module_index_entries WHERE commit_id=?1",
+        [&first],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO purged_module_names(module_id,name) VALUES('mod_missing','已删模块')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE module_index_entries SET module_id='mod_missing',version_id='ver_missing',
+         entry_json='{\"module_id\":\"mod_missing\",\"version_id\":\"ver_missing\"}'
+         WHERE commit_id=?1 AND position=0",
+        [&first],
+    )
+    .unwrap();
+    drop(db);
+    let mut s = Store::open(&root).unwrap();
+    let err = s
+        .publish_local_release(&index, "main", &first, "tester")
+        .unwrap_err();
+    assert!(err.contains("缺失模块"), "{err}");
+    assert!(err.contains("已删模块"), "{err}");
+    assert!(s.list_showroom(None).unwrap().is_empty());
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}

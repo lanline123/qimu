@@ -246,7 +246,18 @@ impl Store {
             return Err("提交不属于当前分支".into());
         }
         let entries = self.read_module_index_entries_resolved(commit_id)?;
-        if self.playable_entries(entries)?.0.is_empty() {
+        // A missing module refuses the whole publication by
+        // name, like submission packaging: silently freezing
+        // the surviving entries would present a partial deck
+        // as the published release.
+        let (playable, missing) = self.playable_entries(entries)?;
+        if !missing.is_empty() {
+            return Err(format!(
+                "存在缺失模块，不能发布到演示：{}。请先修复缺失模块",
+                missing.join("、")
+            ));
+        }
+        if playable.is_empty() {
             return Err("没有可发布的模块".into());
         }
         let existing = tx
