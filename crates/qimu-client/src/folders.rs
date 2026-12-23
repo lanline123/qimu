@@ -50,9 +50,11 @@ pub(super) struct FolderEdit {
     /// as "first among the children"). The editor row renders
     /// under that same row, so the input position and the
     /// committed landing agree. None = the unanchored entries
-    /// (blank area, 目录 header button): the editor sits at
-    /// the top and the folder lands at the group's end, as
-    /// before.
+    /// (blank area, 目录 header button): the folder lands at
+    /// the group's end, so the editor row renders at the
+    /// tree's end — its final position (user report
+    /// 2026-12-23: it used to sit at the top, then jump to
+    /// the last row on commit).
     pub(super) after: Option<String>,
 }
 
@@ -564,13 +566,6 @@ impl App {
                 // the 目录 header row; see the allocation note above.)
             });
         }
-        // an inline editor for a NEW root folder sits right under 全部
-        // (unanchored creates only: an anchored root create renders
-        // under its anchor row in the loop below)
-        if matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.is_none() && e.after.is_none()) {
-            self.folder_edit_row(ui, 0.0, ChromeIcon::Folder, palette_color(ICON_TINT));
-            ui.add_space(2.0);
-        }
         // Index page only (uncat): 未分类, the home of every index
         // whose folder_id is NULL — where every new index lands by
         // default. It is a filter sentinel (selected == Some("")),
@@ -688,6 +683,29 @@ impl App {
                     .any(|c| fid != *c && chain_hits(&folders, &fid, c))
             });
         }
+        // A sibling create lands after the anchor's whole
+        // subtree (core anchors on the next sibling), so its
+        // editor row renders after the anchor's last visible
+        // descendant — directly under the anchor row it would
+        // sit above the anchor's children and jump past them
+        // on commit, the same position jump as the unanchored
+        // top editor (user report 2026-12-23).
+        let sibling_editor_after: Option<String> = match &self.folder_edit {
+            Some(e)
+                if e.target.is_none()
+                    && e.after.is_some()
+                    && e.after != e.parent
+                    && e.scope == scope =>
+            {
+                let anchor = e.after.as_deref().unwrap_or_default();
+                ordered
+                    .iter()
+                    .map(|f| s(f, "id"))
+                    .filter(|fid| chain_hits(&folders, fid, anchor))
+                    .last()
+            }
+            _ => None,
+        };
         let mut row_rects: Vec<(String, String, egui::Rect)> = Vec::new();
         for f in &ordered {
             let fid = s(f, "id");
@@ -966,10 +984,7 @@ impl App {
             // child case is excluded by the anchor differing
             // from the parent (there anchor == parent, and the
             // child editor above owns that row).
-            if matches!(&self.folder_edit, Some(e) if e.target.is_none()
-                && e.after.as_deref() == Some(fid.as_str())
-                && e.after != e.parent)
-            {
+            if sibling_editor_after.as_deref() == Some(fid.as_str()) {
                 self.folder_edit_row(
                     ui,
                     d as f32 * 15.0,
@@ -978,6 +993,18 @@ impl App {
                 );
                 ui.add_space(2.0);
             }
+        }
+        // An inline editor for a NEW root folder from an
+        // unanchored entry (blank area, 目录 header button)
+        // renders at the tree's end: core lands an unanchored
+        // create at the sibling group's end (sort = scope
+        // max + 1), which in walk order is after the last
+        // root's whole subtree — exactly here. It used to sit
+        // under 全部 at the top and jump to the last row on
+        // commit (user report 2026-12-23).
+        if matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.is_none() && e.after.is_none() && e.scope == scope) {
+            self.folder_edit_row(ui, 0.0, ChromeIcon::Folder, palette_color(ICON_TINT));
+            ui.add_space(2.0);
         }
         // blank area: right-click creates a root folder
         let blank = ui.allocate_response(
@@ -1476,6 +1503,10 @@ impl App {
                 );
                 if self.folder_edit_focus {
                     resp.request_focus();
+                    // The unanchored editor sits at the tree's
+                    // end, possibly below the fold: bring it
+                    // into view so typing is visible.
+                    resp.scroll_to_me(None);
                     self.folder_edit_focus = false;
                 }
                 // Ending the edit (user report 2026-11-25): Enter
