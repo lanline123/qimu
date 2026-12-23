@@ -86,13 +86,20 @@ impl App {
     fn exit_status(&self) -> usize {
         if self.importing.is_some()
             || self.translating.is_some()
+            || self.translate_batch.is_some()
+            || self.translate_prepping
             || self.export_batch.is_some()
             || self.settings.backup_job.is_some()
+            || self.settings.mig_running
+            || self.folder_deleting.is_some()
+            || !self.lan_saving.is_empty()
+            || self.lan_import.is_some()
             || !self.org_write_ctx.is_empty()
             || crate::transfer::active_transfer().is_some()
         {
             BUSY
         } else if self.pending_show.is_some()
+            || self.dc.is_some()
             || self.view_slots.show.is_some()
             || self
                 .overlays
@@ -106,7 +113,9 @@ impl App {
     }
 
     fn other_edits_open(&self) -> bool {
-        self.overlays
+        self.folder_edit.is_some()
+            || self.deck_title_edit.is_some()
+            || self.overlays
             .iter()
             .any(|o| matches!(o, Overlay::Light(l) if l.note_edit.is_some()))
             || self
@@ -233,7 +242,9 @@ impl App {
                 discard = ui.button(tr("放弃修改并退出")).clicked();
             });
         });
-        if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if cancel
+            || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             self.setup_request(true);
             self.exit_guard.prompt = None;
         } else if save || discard {
