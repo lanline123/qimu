@@ -2199,8 +2199,32 @@ impl LocalStore {
             // the whole deck aside to the byte road below,
             // exactly like an unreadable page package —
             // never a hard error out of the direct road.
+            // Byte-source caliber (fix-forward audit): a
+            // standing presentation's pages are captured by
+            // their canonical content-record hash, the same
+            // source the byte road's export material reads —
+            // not the entity row's `content_hash` the
+            // presentation carries. A frozen presentation
+            // keeps the manifest's captured hash verbatim
+            // (that is the freeze), mirroring
+            // `read_canon_presentation`'s own frozen gate.
+            // A page with no content record resolves to an
+            // empty hash and steps aside below, so the byte
+            // road reports it whole-deck as before.
+            let frozen = store.get_module_index_publish_strategy(&index_id)?
+                == qimu_core::module_model::PublishStrategy::Frozen
+                && store.read_module_index_frozen_manifest(&index_id)?.is_some();
             let readers = presentation.page_sequence().into_iter()
-                .map(|(_, page)| store.file_reader(&page.content_hash).ok())
+                .map(|(_, page)| {
+                    let hash = if frozen {
+                        page.content_hash.clone()
+                    } else {
+                        store.module_page_content_hash(&page.page_id)
+                            .ok().flatten().unwrap_or_default()
+                    };
+                    let reader = store.file_reader(&hash).ok()?;
+                    Some((hash, reader))
+                })
                 .collect::<Vec<_>>();
             Ok((presentation, values, readers))
         })();
@@ -2212,20 +2236,23 @@ impl LocalStore {
         let run = || -> Result<Option<crate::direct_show::ShowDeckSpec>, String> {
             let mut pages: Vec<crate::direct_show::SpecPage> = Vec::new();
             let mut scripts: Vec<String> = Vec::new();
-            for ((_pos, page), reader) in presentation.page_sequence().into_iter().zip(readers) {
-                if cancelled() || page.page_id.is_empty() || page.content_hash.is_empty() {
+            for ((_pos, page), captured) in presentation.page_sequence().into_iter().zip(readers) {
+                if cancelled() || page.page_id.is_empty() {
                     return Ok(None);
                 }
-                let Some(reader) = reader else {
+                let Some((hash, reader)) = captured else {
                     return Ok(None);
                 };
+                if hash.is_empty() {
+                    return Ok(None);
+                }
                 // Lazy: bytes load only on a cache miss
                 // downstream (see SpecPage). An unreadable
                 // package now surfaces there and the caller
                 // falls back whole-deck, as before.
                 pages.push(crate::direct_show::SpecPage::new(
                     page.page_id.clone(),
-                    page.content_hash.clone(),
+                    hash,
                     reader,
                 ));
                 scripts.push(if include_notes {
@@ -2293,8 +2320,19 @@ impl LocalStore {
             }
             for page in pages {
                 if cancelled() { return Err(crate::tr("放映已取消").into()); }
-                let reader = store.file_reader(&page.content_hash)?;
-                readers.push((page.id.clone(), page.content_hash.clone(), reader));
+                // Byte-source caliber (fix-forward audit):
+                // capture by the canonical content-record
+                // hash, as every export seat does — never
+                // the entity row's `content_hash`. A page
+                // with no content record fails the whole
+                // spec, the standing export caliber (the
+                // caller falls back to the byte road, which
+                // reports the same page).
+                let hash = store.module_page_content_hash(&page.id)?
+                    .filter(|h| !h.is_empty())
+                    .ok_or("页面内容不存在")?;
+                let reader = store.file_reader(&hash)?;
+                readers.push((page.id.clone(), hash, reader));
                 scripts.push(note.unwrap_or(&page.notes_text).clone());
             }
         }

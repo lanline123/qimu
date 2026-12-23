@@ -209,6 +209,52 @@ impl Store {
         ref_id: &str,
         user_id: &str,
     ) -> SResult<NotificationRec> {
+        // Dedup (fix-forward audit): a repeated important
+        // message — the same failure retried, the same page
+        // pasted again — must not stack a fresh unread row
+        // per attempt. An unread local row with the same
+        // kind, title and reference already says it; bump
+        // its time so it stands at the top again and return
+        // it instead of inserting. Once the user reads it,
+        // the next occurrence inserts anew. The reference
+        // rides in the key so same-titled notices about
+        // different objects (duplicate-page cards) stay
+        // distinct rows.
+        if !title.is_empty() {
+            let existing: Option<NotificationRec> = self
+                .conn
+                .query_row(
+                    "SELECT id, user_id, kind, title, body, ref_kind, ref_id, created_ms, read, source FROM notifications WHERE source='local' AND read=0 AND kind=?1 AND title=?2 AND ref_kind=?3 AND ref_id=?4 ORDER BY created_ms DESC, rowid DESC LIMIT 1",
+                    params![kind, title, ref_kind, ref_id],
+                    |r| {
+                        Ok(NotificationRec {
+                            id: r.get(0)?,
+                            user_id: r.get(1)?,
+                            kind: r.get(2)?,
+                            title: r.get(3)?,
+                            body: r.get(4)?,
+                            ref_kind: r.get(5)?,
+                            ref_id: r.get(6)?,
+                            created_ms: r.get(7)?,
+                            read: r.get(8)?,
+                            source: r.get(9)?,
+                            seq: 0,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(mut rec) = existing {
+                rec.created_ms = now_ms();
+                self.conn
+                    .execute(
+                        "UPDATE notifications SET created_ms=?2 WHERE id=?1",
+                        params![rec.id, rec.created_ms],
+                    )
+                    .map_err(db_err)?;
+                return Ok(rec);
+            }
+        }
         let rec = NotificationRec {
             id: new_id("loc"),
             user_id: user_id.to_string(),

@@ -851,6 +851,21 @@ impl crate::store::Store {
         }
     }
 
+    /// The blob hash in a page entity's canonical content
+    /// record — the one byte-source caliber every export /
+    /// direct-show capture reads through (fix-forward audit:
+    /// the entity row's own `content_hash` column is not
+    /// that source and the two can diverge). None when the
+    /// entity carries no content record; such a page has no
+    /// readable content, exactly as `get_module_page_content`
+    /// reports it.
+    pub fn module_page_content_hash(
+        &self,
+        page_id: &str,
+    ) -> Result<Option<String>, String> {
+        page_content_hash(&self.conn, page_id).map_err(|e| e.to_string())
+    }
+
     pub fn independent_version_copy(&mut self, source: &str, target: &str) -> Result<ModuleVersion,String> {
         super::versions::copy_version_mode(&mut self.conn, source, target, VersionKind::Draft, None, true).map_err(|e| e.to_string())
     }
@@ -2356,15 +2371,24 @@ impl crate::store::Store {
         ),
         String,
     > {
-        self.canon_material_with(entries, |page_id, _| {
-            let bytes = self.get_module_page_content(page_id)?
-                .ok_or("页面内容不存在")?;
-            crate::pptx::Package::load(&bytes)
+        self.canon_material_with(entries, |_, hash| {
+            crate::pptx::Package::load(&self.file_get(hash)?)
         })
     }
 
     /// Keep version resolution, page order and scripts identical for export
     /// and playback. Playback captures readers without unpacking the pages.
+    /// The hash handed to `capture` is the page's canonical
+    /// content-record hash — the same byte source
+    /// `canon_export_material` has always read through
+    /// `get_module_page_content` — never the entity row's
+    /// own `content_hash` column (fix-forward audit: the
+    /// direct-construction and deck captures used to take
+    /// bytes by the entity hash while every other export
+    /// seat took the content record, so the seats could
+    /// assemble different bytes for one page). A page with
+    /// no content record fails the whole materialization,
+    /// the standing export caliber.
     pub fn canon_material_with<T>(
         &self,
         entries: &[ModuleIndexEntry],
@@ -2390,7 +2414,13 @@ impl crate::store::Store {
                     position + 1,
                     page.id,
                 );
-                pkgs.push(capture(&page.id, &page.content_hash)
+                let hash = self.module_page_content_hash(&page.id)?
+                    .filter(|h| !h.is_empty())
+                    .ok_or_else(|| format!(
+                        "{}的图片或页面资源无法读取：页面内容不存在",
+                        context()
+                    ))?;
+                pkgs.push(capture(&page.id, &hash)
                     .map_err(|error| format!("{}的图片或页面资源无法读取：{error}", context()))?);
                 fps.push(page.fingerprint.clone());
                 scripts.push(page.notes_text.clone());

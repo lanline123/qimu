@@ -531,6 +531,61 @@ impl App {
         if i >= self.conns.len() {
             return;
         }
+        // Offline retry of the standing session (fix-forward
+        // audit): the account menu's 重试 on the current row
+        // while the org server is unreachable but the user is
+        // still signed in is a liveness probe, not a fresh
+        // activation. A transport failure must keep the
+        // session, the token mirror and the Connected status
+        // exactly as they stand (the menu then keeps offering
+        // 重试 instead of popping the login window over a
+        // session that was never refused); only an answered
+        // refusal (401 / business error) falls through to the
+        // normal activation below, which retires the dead
+        // session as before. Switching to another connection
+        // and every login path are untouched: this branch
+        // requires the already-active connection, a live user
+        // object and the unreachable latch.
+        if self.active == Some(i)
+            && self.user.is_some()
+            && self.org_unreachable.get()
+            && self.conns[i].status == ConnStatus::Connected
+            && self.conns[i].token.is_some()
+        {
+            let (url, tok) = (self.conns[i].url.clone(), self.conns[i].token.clone());
+            match raw_call_k(&url, tok.as_deref(), "GET", "/v1/me", None, true) {
+                Ok(v) => {
+                    note_server_instance(&v);
+                    self.note_must_change(&v);
+                    if let Some(u) = v.get("user").cloned() {
+                        self.user = Some(u);
+                    }
+                    self.org_unreachable.set(false);
+                    self.org_cooldown_until.set(None);
+                    self.org_cooldown_strikes.set(0);
+                    self.capture_conn_protocol(i);
+                    self.persist_conns();
+                    self.msg = format!("已恢复与服务器 {} 的连接", self.conns[i].name);
+                    self.refresh_all();
+                    return;
+                }
+                Err(CallFail::Transport(_)) => {
+                    self.org_unreachable.set(true);
+                    self.note_org_transport_failure();
+                    self.say(format!(
+                        "仍无法连接服务器 {}，已保留登录状态，服务器恢复后可重试",
+                        self.conns[i].name
+                    ));
+                    return;
+                }
+                Err(_) => {
+                    // The server answered and refused the
+                    // session: fall through to the normal
+                    // activation, which clears it and lets
+                    // the caller raise the login window.
+                }
+            }
+        }
         if self.active != Some(i) {
             self.clear_account_state();
         }

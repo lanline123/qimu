@@ -273,18 +273,48 @@ impl App {
     /// the event source so a later toast in the same frame cannot hide it.
     pub(super) fn say_important(&mut self, text: impl Into<String>) {
         self.say(text);
-        if self.local.is_none() || self.msg.is_empty() {
+        if self.msg.is_empty() {
             return;
         }
-        let _ = self.call_work(
+        // A failed persist must never be silent
+        // (fix-forward audit): with no local library open
+        // the message cannot land in the inbox, so it is
+        // recorded in the client log file instead of
+        // vanishing behind the toast. The write itself is
+        // local dispatch only — a claimed local write never
+        // falls through to the server, signed in or not.
+        if self.local.is_none() {
+            startup_log(&format!(
+                "important message not persisted (local library closed): {}",
+                self.msg
+            ));
+            return;
+        }
+        let body = json!({
+            "title": self.msg,
+            "body": "",
+            "user_id": self.user_id(),
+        });
+        // One immediate retry for a transient busy verdict,
+        // then the log file carries the message and the
+        // failure — never a silent drop.
+        let first = self.call_work(
             "POST",
             "/v1/local-messages/system",
-            Some(json!({
-                "title": self.msg,
-                "body": "",
-                "user_id": self.user_id(),
-            })),
+            Some(body.clone()),
         );
+        if let Err(e) = first {
+            if let Err(e2) = self.call_work(
+                "POST",
+                "/v1/local-messages/system",
+                Some(body),
+            ) {
+                startup_log(&format!(
+                    "important message persist failed (retry too): {} | first: {e} | retry: {e2}",
+                    self.msg
+                ));
+            }
+        }
         self.refresh_messages();
     }
 

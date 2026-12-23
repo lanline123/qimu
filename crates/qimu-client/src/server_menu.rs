@@ -19,7 +19,13 @@ pub(super) fn server_list(
         ui.strong(tr("我的组织"));
     }
     for (index, conn) in connections.iter().enumerate() {
-        let current = active == Some(index) && conn.status == ConnStatus::Connected;
+        // The current-organization mark stands on the active
+        // row in every state (fix-forward audit): a failed or
+        // logged-out active connection is still the current
+        // one, and hiding the ✓ there left the menu with no
+        // current row at all. Reachability only picks the
+        // row's action label below.
+        let current = active == Some(index);
         let status = if current && offline {
             ConnStatus::Failed
         } else {
