@@ -163,7 +163,14 @@ fn old_tag_schema_migrates_without_changing_entries_or_names() {
     let (root, s, index, first) = seed("release-old");
     drop(s);
     let db = Connection::open(root.join("qimu.db")).unwrap();
+    // The seed DB was opened by current code, so it
+    // carries the aaa69ce7 title-follow trigger; a real
+    // pre-aaa library has neither trigger. Drop them to
+    // simulate that library faithfully before rewinding
+    // the tag schema.
     db.execute_batch("PRAGMA foreign_keys=OFF;
+        DROP TRIGGER IF EXISTS follow_index_title;
+        DROP TRIGGER IF EXISTS remove_release_preferences;
         DROP TABLE showroom_releases;
         DROP TABLE module_index_release_tags;
         CREATE TABLE old_commits(id TEXT PRIMARY KEY,index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
