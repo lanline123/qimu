@@ -1,18 +1,8 @@
 //! Match an entire group with multiplicity, recording any permutation. A page inside a longer version is not a standalone module.
 //!
-//! Long-term rule (ruling 2026-12-21): a multi-chapter
-//! deck respects its chapter boundaries. Whole-group
-//! reuse never crosses a chapter boundary -- an existing
-//! version spanning two chapters is not reused as one
-//! block for either chapter, and two chapters are never
-//! merged into one reused group just because their pages
-//! are all known. Reuse is decided per chapter block;
-//! below that, page entities still deduplicate by
-//! fingerprint, so a chapter that lands fresh references
-//! the standing entities instead of copying content.
-//! (内容变化才产生新版本，组合变化由索引承载，重复操作
-//! 由导入记录承载 -- see `record_import_occurrence_tx`
-//! in the parent module for the principle this serves.)
+//! A per-page import may reuse a complete version across source sections.
+//! Explicit multi-page blocks remain independent. A partial match shares
+//! the page entity without importing unrelated pages from its version.
 use super::*;
 use crate::module_model as model;
 
@@ -106,23 +96,15 @@ pub(super) fn plan(
     target: Option<&str>,
 ) -> Result<Vec<(ImportBlockSpec, Option<Existing>)>, String> {
     let mut out = Vec::new();
-    // The page-wall default is a sequence of singleton blocks. A complete
-    // existing group can occupy several adjacent positions without adding
-    // any slides. Keep section boundaries and explicit language overrides:
-    // the match window ends at the section end, so a group spanning two
-    // chapters can never be reused whole across the boundary (the
-    // chapter rule in the module doc).
+    // A native section is presentation metadata, not a reuse boundary.
+    // Only consume adjacent positions that cover the complete version.
     if target.is_none() && blocks.len() > 1
         && blocks.iter().all(|b| b.pages.len() == 1 && b.lang.is_none())
     {
         let order: Vec<_> = blocks.iter().map(|b| b.pages[0]).collect();
         let mut cursor = 0;
         while cursor < order.len() {
-            let section_end = opened.sections.as_ref()
-                .and_then(|sections| sections.iter().find(|s| s.pages.contains(&order[cursor])))
-                .map(|section| cursor + order[cursor..].iter().take_while(|i| section.pages.contains(i)).count())
-                .unwrap_or(order.len());
-            let hit = longest(conn, opened, facts, &order[cursor..section_end], None)
+            let hit = longest(conn, opened, facts, &order[cursor..], None)
                 .map_err(|e| e.to_string())?;
             let end = cursor + hit.as_ref().map_or(1, |h| h.pages.len());
             let mut block = blocks[cursor].clone();

@@ -868,8 +868,8 @@ impl App {
         // start the standing import funnel in
         // exactly the form the index side's own
         // picker entry runs it (folder-less
-        // modules, the deck's own plan, per-page
-        // off — the #20 caliber of
+        // modules, per-page with complete version
+        // reuse, as in
         // act_import_ppt_for_index / the #20
         // wall drop). The import's terminal beat
         // reads the ticket and runs the standing
@@ -904,7 +904,7 @@ impl App {
         };
         self.index.canonical_import_insert =
             Some(CanonicalImportInsert { index_id, anchor });
-        self.import_ppt_path_scoped(path, None, None, None, false);
+        self.import_ppt_path_scoped(path, None, None, None);
         // A synchronous start failure (an
         // unreadable file, no local library)
         // never reaches a terminal beat: the

@@ -47,11 +47,6 @@ pub(super) struct DropImportJob {
     /// itself once its plan is settled, never eagerly at drop
     /// time.
     pub(super) new_module: Option<(String, String)>,
-    /// The per-page plan (paste plan, user ruling
-    /// 2026-12-02): set from the drop's surface at job
-    /// assembly — a content (#30) drop runs per-page, an
-    /// index (#20) drop keeps the standing import behavior.
-    pub(super) per_page: bool,
 }
 
 /// The scan of one drop: every PPT found with its relative
@@ -277,7 +272,6 @@ impl App {
                         index_folder,
                         module_id: None,
                         new_module: None,
-                        per_page: scope == "content",
                     });
                 }
                 Err(_) => failed_files.push(path_name(path)),
@@ -333,14 +327,13 @@ impl App {
         if let Some(module_id) = job.module_id {
             self.import_module_ppt_path(job.path, module_id);
         } else if let Some((group_id, folder_id)) = job.new_module {
-            self.import_module_ppt_new_path(job.path, group_id, folder_id, job.per_page);
+            self.import_module_ppt_new_path(job.path, group_id, folder_id);
         } else {
             self.import_ppt_path_scoped(
                 job.path,
                 job.content_folder,
                 job.index_folder,
                 None,
-                job.per_page,
             );
         }
     }
@@ -372,7 +365,6 @@ impl App {
             index_folder: None,
             module_id: Some(module_id.clone()),
             new_module: None,
-            per_page: true,
         }).collect::<Vec<_>>();
         let total = jobs.len();
         if self.importing.is_none() && self.drop_import_queue.is_empty() {
@@ -392,10 +384,7 @@ impl App {
     /// switch, line Q): every dropped deck is imported as NEW
     /// canonical module(s) -- the deck is opened first and its
     /// plan decides the modules (line P5-3): one block per
-    /// module, so a sectioned deck becomes several modules
-    /// named after their sections once the plan prompt is
-    /// confirmed, and a sectionless deck the single module
-    /// named after the file, as before. The modules are
+    /// module, with existing versions reused where possible. The modules are
     /// created by the import commit itself, never eagerly
     /// here, so cancelling the plan leaves nothing behind.
     /// Page-level fingerprint reuse applies inside the
@@ -465,7 +454,6 @@ impl App {
                     self.content.import_group.clone(),
                     folder.unwrap_or_default(),
                 )),
-                per_page: true,
             });
         }
         let total = jobs.len();
@@ -478,7 +466,7 @@ impl App {
         self.drop_import_queue.extend(it);
         let mut parts: Vec<String> = Vec::new();
         if total > 0 {
-            parts.push(format!("开始拖放导入：{total} 份 PPT，每页将新建为独立模块"));
+            parts.push(format!("开始拖放导入：{total} 份 PPT，复用已有内容，新页各建一个模块"));
         }
         if created_folders > 0 {
             parts.push(format!("新建 {created_folders} 个文件夹"));

@@ -844,3 +844,54 @@ fn lazy_import_occurrences_count_fresh_landing_and_reuse() {
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn page_import_reuses_complete_versions_across_sections_and_shares_partial_hits() {
+    let _guard = fault_lock();
+    for lazy in [false, true] {
+        let root = temp_root(if lazy { "page-reuse-lazy" } else { "page-reuse-direct" });
+        let mut store = Store::open(&root).unwrap();
+        let seed = deck_bytes(&["甲", "乙", "丙"], None);
+        let opened = store.open_module_import(&seed, Some("zh"), "原稿").unwrap();
+        let original = store.commit_module_import_new_modules(
+            &opened, &opened.plan, &seed, "原稿", "", "",
+        ).unwrap();
+        let version = &original[0].1.id;
+        let deck = deck_bytes(
+            &["甲", "乙", "丙", "新一", "新二", "乙"],
+            Some(&[("上", vec![0]), ("下", vec![1, 2, 3, 4, 5])]),
+        );
+        let opened = store.open_module_import(&deck, Some("zh"), "混合稿").unwrap();
+        let plan: Vec<_> = opened.pages.iter().enumerate().map(|(i, page)| {
+            qimu_core::import::ImportBlockSpec {
+                name: page.title.clone(), pages: vec![i], lang: None, form: None,
+            }
+        }).collect();
+        let expected: Vec<_> = opened.pages.iter().map(|page| page.fingerprint.clone()).collect();
+        let index = if lazy {
+            let pending = store.open_module_import_lazy_new_modules(
+                &opened, &plan, &deck, "混合稿.pptx", "混合稿", "", "", "", true,
+            ).unwrap();
+            let result = drive(&mut store, &pending.pending_id);
+            assert!(result.done && !result.failed, "{}", result.error);
+            result.index_id.unwrap()
+        } else {
+            let placements = store.commit_module_import_new_modules(
+                &opened, &plan, &deck, "混合稿", "", "",
+            ).unwrap();
+            assert!(placements[0].4.reused);
+            assert_eq!(&placements[0].1.id, version);
+            store.build_import_auto_index(
+                &placements, "混合稿.pptx", "混合稿", "tester", "", "",
+            ).index_id.unwrap()
+        };
+        let groups = index_entry_fingerprints(&root, &store, &index);
+        assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [3, 1, 1, 1]);
+        assert_eq!(groups.into_iter().flatten().collect::<Vec<_>>(), expected);
+        assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM modules"), 4);
+        assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_versions"), 4);
+        assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_pages"), 5);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
