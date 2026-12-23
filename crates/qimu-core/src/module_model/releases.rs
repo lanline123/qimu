@@ -24,6 +24,30 @@ fn db(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
+/// add_tag's refusal channel: a database failure, or a
+/// named, user-facing refusal (a reattach collision the
+/// caller must show verbatim instead of a raw SQLite
+/// UNIQUE error).
+pub(super) enum AddTagError {
+    Db(rusqlite::Error),
+    Friendly(String),
+}
+
+impl From<rusqlite::Error> for AddTagError {
+    fn from(e: rusqlite::Error) -> Self {
+        AddTagError::Db(e)
+    }
+}
+
+impl std::fmt::Display for AddTagError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AddTagError::Db(e) => write!(f, "{e}"),
+            AddTagError::Friendly(m) => write!(f, "{m}"),
+        }
+    }
+}
+
 fn next_number(conn: &Connection, index: &str, branch: &str) -> rusqlite::Result<SemVer> {
     let latest = conn
         .query_row(
@@ -42,7 +66,7 @@ pub(super) fn add_tag(
     branch: &str,
     commit: &str,
     label: Option<&str>,
-) -> rusqlite::Result<ReleaseTag> {
+) -> Result<ReleaseTag, AddTagError> {
     // A published tag can outlive its index association. Reattach the
     // same release so existing default selections and fixed links survive.
     if let Some(mut retained) = conn
@@ -58,9 +82,65 @@ pub(super) fn add_tag(
         if let Some(name) = label {
             retained.tag = name.to_owned();
         }
+        // While this tag floated detached, the branch may
+        // have grown another tag carrying its name or its
+        // numeric slot. The UPDATE below would die on the
+        // UNIQUE(index_id,branch,tag) / UNIQUE(index_id,
+        // branch,major,minor,patch) constraints with a raw
+        // SQLite error; refuse by name instead, before any
+        // write, so the retained release stays detached
+        // and untouched.
+        let name_taken: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM module_index_release_tags
+             WHERE index_id=?1 AND branch=?2 AND tag=?3 AND id<>?4)",
+            params![index, branch, retained.tag, retained.id],
+            |r| r.get(0),
+        )?;
+        if name_taken {
+            return Err(AddTagError::Friendly(format!(
+                "Tag「{}」已被占用：该索引分支上已有同名版本，请先重命名或移除占用它的 Tag",
+                retained.tag
+            )));
+        }
+        let slot_taken: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM module_index_release_tags
+             WHERE index_id=?1 AND branch=?2 AND major=?3 AND minor=?4 AND patch=?5
+               AND id<>?6)",
+            params![
+                index,
+                branch,
+                retained.number.major,
+                retained.number.minor,
+                retained.number.patch,
+                retained.id
+            ],
+            |r| r.get(0),
+        )?;
+        if slot_taken {
+            return Err(AddTagError::Friendly(format!(
+                "Tag「{}」的版本号 v{}.{}.{} 已被占用：该索引分支上已有同号版本，请先处理占用它的 Tag",
+                retained.tag, retained.number.major, retained.number.minor, retained.number.patch
+            )));
+        }
         conn.execute(
             "UPDATE module_index_release_tags SET index_id=?1, tag=?2 WHERE id=?3",
             params![index, retained.tag, retained.id],
+        )?;
+        // The retained number's release_numbers row may
+        // have died with a purged index (FK cascade) while
+        // the tag floated; backfill it so next_number and
+        // the numeric-slot guard keep seeing the slot as
+        // occupied. INSERT OR IGNORE: a surviving row is
+        // already the same fact.
+        conn.execute(
+            "INSERT OR IGNORE INTO release_numbers VALUES(?1,?2,?3,?4,?5)",
+            params![
+                index,
+                branch,
+                retained.number.major,
+                retained.number.minor,
+                retained.number.patch
+            ],
         )?;
         return Ok(retained);
     }
@@ -149,7 +229,13 @@ pub(super) fn migrate_tags(conn: &Connection) -> rusqlite::Result<()> {
             r.get_ref(1)?.as_str()?,
             r.get_ref(2)?.as_str()?,
             Some(r.get_ref(3)?.as_str()?),
-        )?;
+        )
+        .map_err(|e| match e {
+            AddTagError::Db(e) => e,
+            // Unreachable in migration (no detached rows
+            // exist yet); keep the message if it ever fires.
+            AddTagError::Friendly(m) => rusqlite::Error::InvalidParameterName(m),
+        })?;
         count += 1;
     }
     if count
@@ -222,10 +308,13 @@ impl Store {
             return Err(format!("当前提交已有 Tag {existing}"));
         }
         let tag = add_tag(&tx, index, &branch, &commit, label).map_err(|e| match e {
-            rusqlite::Error::SqliteFailure(ref err, _) if err.extended_code == 2067 => {
+            AddTagError::Friendly(m) => m,
+            AddTagError::Db(rusqlite::Error::SqliteFailure(ref err, _))
+                if err.extended_code == 2067 =>
+            {
                 "标签名已使用".to_string()
             }
-            _ => db(e),
+            AddTagError::Db(e) => db(e),
         })?;
         tx.commit().map_err(db)?;
         Ok(tag)
@@ -332,7 +421,8 @@ impl Store {
             .map_err(db)?;
         let release = match existing {
             Some(t) => t,
-            None => add_tag(&tx, index_id, branch, commit_id, None).map_err(db)?,
+            None => add_tag(&tx, index_id, branch, commit_id, None)
+                .map_err(|e| e.to_string())?,
         };
         // Self-heal dangling links first: a showroom row
         // deleted out from under its release links used to

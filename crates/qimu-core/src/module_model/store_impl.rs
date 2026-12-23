@@ -2171,9 +2171,13 @@ impl crate::store::Store {
                 .filter(|c| c.index_id == index_id).ok_or("提交不属于该索引")?;
             releases::add_tag(&tx, index_id, &commit.branch, commit_id, Some(tag))
                 .map_err(|e| match e {
-                    rusqlite::Error::SqliteFailure(ref err, _) if err.extended_code == 2067 =>
-                        "此提交已有标签，或标签名已被使用".to_string(),
-                    _ => e.to_string(),
+                    releases::AddTagError::Friendly(m) => m,
+                    releases::AddTagError::Db(rusqlite::Error::SqliteFailure(ref err, _))
+                        if err.extended_code == 2067 =>
+                    {
+                        "此提交已有标签，或标签名已被使用".to_string()
+                    }
+                    releases::AddTagError::Db(e) => e.to_string(),
                 })?;
         }
         if let Some(strategy) = strategy {
