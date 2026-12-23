@@ -17,16 +17,7 @@ impl App {
         }
         if ui.link(&number).on_hover_text(tr("历史版本")).clicked() {
             let id = s(item, "id");
-            let show = id.split('@').next().unwrap_or("").to_owned();
-            match self.load_releases(&show) {
-                Ok(browser) => {
-                    self.showroom.releases = Some(browser);
-                    self.showroom.selected_card = None;
-                    self.showroom.multi.clear();
-                    self.showroom.stack.pop_to(0);
-                }
-                Err(e) => self.msg = e,
-            }
+            self.open_release_history(id.split('@').next().unwrap_or_default());
         }
     }
 

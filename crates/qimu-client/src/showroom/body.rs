@@ -74,7 +74,13 @@ impl App {
         // over whatever frame is current, and the deck frame
         // beneath stays exactly as it is while it is open.
         if let SrFrame::Deck(mut deck) = self.showroom.stack.replace_top(SrFrame::Wall) {
+            let depth = self.showroom.stack.depth();
             self.showroom_deck(ui, &mut deck);
+            // A version click popped the temporary frame. Putting the
+            // deck back now would replace the history browser's root.
+            if self.showroom.stack.depth() < depth {
+                return;
+            }
             if deck.paste_request {
                 // Card-menu / seam-menu paste (old-tail
                 // T1): the frame goes back first, then the
