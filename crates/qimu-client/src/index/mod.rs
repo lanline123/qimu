@@ -186,14 +186,59 @@ pub(super) struct BuildIndexSession {
 }
 
 impl BuildIndexSession {
+    /// How many single-page entries of one module the
+    /// reselect seed holds (0 outside a reselect). The
+    /// seed entries are the index's stored rows at open
+    /// time; a single-page row names its module in its
+    /// payload, exactly as the stored slot read does.
+    pub(super) fn reselect_single_page_count(&self, module_id: &str) -> usize {
+        let Some(seed) = &self.reselect else {
+            return 0;
+        };
+        seed.entries
+            .iter()
+            .filter(|entry| {
+                canonical::canonical_entry_module_id(entry) == module_id
+                    && qimu_core::module_model::entry_single_page(&s(entry, "entry_json"))
+                        .is_some()
+            })
+            .count()
+    }
+
+    /// Whether the reselect seed holds several single-page
+    /// entries of one module. Their seed picks are
+    /// indistinguishable — same module, same pinned
+    /// version, no entry or reference identity on a pick —
+    /// so no wall gesture can name one of them: a toggle
+    /// would strip the whole group at once, and a drill
+    /// re-pin would rewrite the first pick and silently
+    /// drop the rest at the finish. Both gestures refuse
+    /// such a module (the wall and the drill bar say why);
+    /// confirming without touching it keeps every
+    /// single-page entry, because the finish matches each
+    /// seed pick to the next surviving single-page row in
+    /// occurrence order. Removing one stays the index
+    /// face's per-entry delete.
+    pub(super) fn reselect_multi_single_page(&self, module_id: &str) -> bool {
+        self.reselect_single_page_count(module_id) >= 2
+    }
+
     /// Toggle one module's pick from a #30 wall click
     /// (line XN-2's gesture): a module with a pick loses
     /// it whole — the pick panel's whole-module toggle
     /// semantics, moved onto the card; a module without
     /// one gains the follow-latest pick. One module, one
     /// pick (see the type's note): there is no second
-    /// slot to fall back to in this flow.
-    pub(super) fn toggle_module(&mut self, module_id: &str) {
+    /// slot to fall back to in this flow. The one refusal
+    /// is a reselect module holding several single-page
+    /// entries (see reselect_multi_single_page): the
+    /// toggle is disabled for it and false says so, so
+    /// the caller can name the reason instead of the
+    /// click silently stripping the group.
+    pub(super) fn toggle_module(&mut self, module_id: &str) -> bool {
+        if self.reselect_multi_single_page(module_id) {
+            return false;
+        }
         if self.picks.iter().any(|p| p.module_id == module_id) {
             self.picks.retain(|p| p.module_id != module_id);
         } else {
@@ -202,6 +247,7 @@ impl BuildIndexSession {
                 version_id: None,
             });
         }
+        true
     }
 
     /// Pin one module's pick to a formal version (the
@@ -209,8 +255,15 @@ impl BuildIndexSession {
     /// existing pick is re-pinned in place — its place in
     /// the pick order does not move — or, for a module
     /// drilled into before it was ever clicked, the fixed
-    /// pick is appended.
-    pub(super) fn pin_module_fixed(&mut self, module_id: &str, version_id: &str) {
+    /// pick is appended. A reselect module holding
+    /// several single-page entries refuses the re-pin for
+    /// the same reason its toggle is disabled; false
+    /// tells the drill bar to say so instead of reporting
+    /// a pin that never landed.
+    pub(super) fn pin_module_fixed(&mut self, module_id: &str, version_id: &str) -> bool {
+        if self.reselect_multi_single_page(module_id) {
+            return false;
+        }
         if let Some(pick) = self.picks.iter_mut().find(|p| p.module_id == module_id) {
             pick.version_id = Some(version_id.to_string());
         } else {
@@ -219,6 +272,7 @@ impl BuildIndexSession {
                 version_id: Some(version_id.to_string()),
             });
         }
+        true
     }
 
     /// The module's current pick, if it has one.
@@ -539,6 +593,71 @@ mod build_index_session_tests {
         assert_eq!(s.picks[0].version_id.as_deref(), Some("v9"));
         assert_eq!(s.picks[1].module_id, "m2");
         assert_eq!(s.picks[1].version_id, None);
+    }
+
+    #[test]
+    fn reselect_multi_single_page_module_refuses_toggle_and_repin() {
+        // Two single-page entries of one module seed two
+        // indistinguishable picks (same module, same pinned
+        // version): the wall toggle must not strip the
+        // group whole, and a drill re-pin must not rewrite
+        // the first pick and drop the rest at the finish.
+        // Both refuse and leave the picks exactly as seeded,
+        // so confirming untouched keeps both entries (the
+        // finish matches each pick to the next surviving
+        // single-page row). Other modules, and a module
+        // with a single single-page entry, toggle as before.
+        let single = |id: &str, module: &str, reference: &str| {
+            json!({
+                "version_id": "v1",
+                "language": "zh",
+                "policy_json": "{\"mode\":\"locked\"}",
+                "entry_json": json!({
+                    "entry_id": id,
+                    "module_id": module,
+                    "version_id": "v1",
+                    "single_page": {
+                        "group_id": "g1",
+                        "reference_id": reference,
+                        "page_id": format!("p-{reference}"),
+                        "slot": 0,
+                    },
+                }).to_string(),
+            })
+        };
+        let mut s = session_with(vec![
+            ("m1", Some("v1")),
+            ("m1", Some("v1")),
+            ("m2", Some("v1")),
+            ("m3", None),
+        ]);
+        s.reselect = Some(CanonicalReselectSeed {
+            index_id: "ix1".to_string(),
+            index_name: "ix".to_string(),
+            branch: "main".to_string(),
+            entries: vec![
+                single("e-a", "m1", "ref-a"),
+                single("e-b", "m1", "ref-b"),
+                single("e-c", "m2", "ref-c"),
+            ],
+        });
+        assert_eq!(s.reselect_single_page_count("m1"), 2);
+        assert!(s.reselect_multi_single_page("m1"));
+        assert!(!s.reselect_multi_single_page("m2"));
+        let seeded = s.picks.clone();
+        assert!(!s.toggle_module("m1"), "the group toggle is disabled");
+        assert_eq!(s.picks, seeded, "a refused toggle changes nothing");
+        assert!(!s.pin_module_fixed("m1", "v9"), "the drill re-pin is disabled");
+        assert_eq!(s.picks, seeded, "a refused re-pin changes nothing");
+        assert!(s.toggle_module("m2"), "one single-page entry still toggles");
+        assert!(s.pick_for("m2").is_none());
+        assert!(s.toggle_module("m3"));
+        assert!(s.pick_for("m3").is_none());
+        assert_eq!(
+            s.picks.iter().filter(|p| p.module_id == "m1").count(),
+            2,
+            "both single-page picks survive for the confirm"
+        );
     }
 
     #[test]

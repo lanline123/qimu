@@ -339,21 +339,32 @@ impl App {
                 });
                 return;
             }
+            // A reselect module holding several single-page
+            // entries refuses the re-pin (its seed picks
+            // carry no entry identity): say so instead of
+            // reporting a pin that never landed. The picks
+            // stand untouched, so the reselect confirm
+            // still keeps every single-page entry.
+            let mut pinned = true;
             if let Some(session) = &mut self.build_index {
-                session.pin_module_fixed(&st.unit_id, &version.id);
+                pinned = session.pin_module_fixed(&st.unit_id, &version.id);
                 session.drill_module = None;
             }
             st.closed = true;
-            self.say(
-                craft_i18n::fmt(
-                    tr("已为「{name}」固定版本 {version}"),
-                    &[
-                        ("name", module_name.as_str()),
-                        ("version", version_label.as_str()),
-                    ],
-                )
-                .to_string(),
-            );
+            if pinned {
+                self.say(
+                    craft_i18n::fmt(
+                        tr("已为「{name}」固定版本 {version}"),
+                        &[
+                            ("name", module_name.as_str()),
+                            ("version", version_label.as_str()),
+                        ],
+                    )
+                    .to_string(),
+                );
+            } else {
+                self.say(tr("该模块含多条单页引用，重选页面中不可更换版本；单页引用保持不变"));
+            }
         }
     }
     /// Open the bottom bar's 备注 view on the top frame's

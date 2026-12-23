@@ -67,6 +67,37 @@ pub(in crate::index) fn canonical_stored_entry_slot(entry: &Value) -> (String, S
     )
 }
 
+/// The slot a clipboard entry would occupy if pasted: the
+/// clip is rebuilt as the stored row it came from and keyed
+/// by `canonical_stored_entry_slot`, the same construction
+/// the stored side uses — a single-page clip therefore keys
+/// its `page:<reference_id>` slot, not the fixed slot of its
+/// source version. Keying candidates by
+/// `canonical_entry_slot` instead made two different single
+/// pages of one version collide with each other, and let a
+/// single page pasted back onto itself slip the pre-check
+/// (its stored twin keys `page:…`, the candidate keyed
+/// `fixed:…`). The payload's module ID is backfilled from
+/// the clip for the slot read only, in case an older payload
+/// never carried one; the committed row is untouched.
+pub(in crate::index) fn canonical_clip_entry_slot(
+    clip: &crate::page_ref_state::ClipEntry,
+) -> (String, String) {
+    let mut row = canonical_moved_entry_row(clip);
+    let mut payload = canonical_entry_payload(&row);
+    if payload
+        .get("module_id")
+        .and_then(Value::as_str)
+        .is_none_or(|id| id.is_empty())
+    {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("module_id".to_string(), json!(clip.module_id));
+            row["entry_json"] = json!(payload.to_string());
+        }
+    }
+    canonical_stored_entry_slot(&row)
+}
+
 /// The picks a 重选页面 session opens with (user rulings
 /// 2026-12-04 23:28 / 2026-12-11): one pick per stored
 /// entry, in entry order, wearing the entry's own slot —

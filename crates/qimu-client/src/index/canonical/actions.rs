@@ -548,6 +548,15 @@ impl App {
         if i >= stored.len() {
             return;
         }
+        // Handler guard (the card already greys the toggle
+        // out): a single-page entry is locked to its source
+        // version by construction, so releasing it to
+        // follow-latest can only fail at the core commit.
+        // Refuse here, in words, with nothing written.
+        if qimu_core::module_model::entry_single_page(&s(&stored[i], "entry_json")).is_some() {
+            self.say(tr("单页引用已锁定来源版本，请先恢复整组引用"));
+            return;
+        }
         let pairs = canonical_pair_entries(&stored, &resolved);
         let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
         rows[i] = canonical_toggled_entry(&pairs[i].0, &pairs[i].1);
@@ -668,8 +677,49 @@ impl App {
         };
         rows[pos]["version_id"] = json!(version_id);
         rows[pos]["language"] = json!(lang);
-        rows[pos]["policy_json"] = json!(r#"{"mode":"fixed"}"#);
+        // The locked spelling every other canonical writer
+        // uses; "fixed" was this seat's own dialect.
+        rows[pos]["policy_json"] = json!(r#"{"mode":"locked"}"#);
         rows[pos]["entry_json"] = json!(payload.to_string());
+        // Target-slot pre-check, in words: narrowing to a
+        // page another single-page entry already references,
+        // or restoring the whole group while a fixed entry
+        // of this version stands, would only fail at the
+        // core commit with its raw slot error. Key the
+        // candidate row by the stored construction (the
+        // payload's module ID backfilled for the read, as
+        // the clipboard candidate does) and refuse before
+        // anything is written. The entry itself never
+        // blocks its own move.
+        let mut candidate = rows[pos].clone();
+        let mut candidate_payload = canonical_entry_payload(&candidate);
+        if candidate_payload
+            .get("module_id")
+            .and_then(Value::as_str)
+            .is_none_or(|id| id.is_empty())
+        {
+            if let Some(object) = candidate_payload.as_object_mut() {
+                object.insert(
+                    "module_id".to_string(),
+                    json!(canonical_entry_module_id(&stored[pos])),
+                );
+                candidate["entry_json"] = json!(candidate_payload.to_string());
+            }
+        }
+        let target = canonical_stored_entry_slot(&candidate);
+        let held_by_sibling = stored
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != pos)
+            .any(|(_, entry)| canonical_stored_entry_slot(entry) == target);
+        if held_by_sibling {
+            if slot.is_some() {
+                self.say(tr("这一页已被本索引的另一条单页引用占用，未做修改"));
+            } else {
+                self.say(tr("该版本的整组引用已在本索引中，未做修改"));
+            }
+            return;
+        }
         if self.canonical_commit_entries(&index, rows, label) {
             let branch = self.index.canonical_branch.clone();
             let after = self.canonical_stored_entries_on(&index, &branch);
@@ -687,6 +737,14 @@ impl App {
         };
         if !resolved.iter().any(|e| canonical_entry_id(e) == entry_id && s(e, "version_id") == version_id) {
             self.say("模块版本已变化，请重新调整页序");
+            return;
+        }
+        // Handler guard (the card hides the order seats on
+        // a single-page entry): a whole-group page order on
+        // a single-page reference can only fail at the core
+        // commit. Refuse here, in words, nothing written.
+        if qimu_core::module_model::entry_single_page(&s(&stored[pos], "entry_json")).is_some() {
+            self.say(tr("单页引用不能设置整组页序，请先恢复整组引用"));
             return;
         }
         let mut rows: Vec<_> = stored.iter().map(canonical_commit_row).collect();
@@ -977,6 +1035,17 @@ impl App {
             self.msg = "更换版本失败：条目已不在当前索引中".to_string();
             return;
         };
+        // Handler guard (the card disables its version
+        // seats on a single-page entry; the change-version
+        // session confirm lands here too): the single-page
+        // reference names a page of its source version, so
+        // moving the entry to another version would strand
+        // it. Refuse here, in words, nothing written — a
+        // standing session stays unspent and can cancel.
+        if qimu_core::module_model::entry_single_page(&s(&stored[pos], "entry_json")).is_some() {
+            self.say(tr("单页引用已锁定来源版本，如需更换版本请先恢复整组引用"));
+            return;
+        }
         let module_id = canonical_entry_module_id(&stored[pos]);
         let detail = self
             .call_work("GET", &format!("/v1/modules/{module_id}"), None)

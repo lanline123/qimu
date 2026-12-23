@@ -2222,3 +2222,13 @@
 	保存并继续	Save and continue
 	保存并退出	Save and quit
 	放弃修改并退出	Discard and quit
+	粘贴失败：所复制条目与本索引已有条目占用同一槽位（同一版本、保持最新或同一单页引用，各只能有一条）	Paste failed: a copied entry already occupies the same slot in this index (the same version, follow-latest, or the same single-page reference can each appear only once)
+	粘贴失败：所剪条目与目标索引已有条目占用同一槽位（同一版本、保持最新或同一单页引用，各只能有一条）	Paste failed: a cut entry already occupies the same slot in the target index (the same version, follow-latest, or the same single-page reference can each appear only once)
+	含 {n} 条单页引用，重选时不可整组取消	Has {n} single-page references; cannot be removed as a group while re-picking
+	该模块含多条单页引用，重选页面中不可整组取消；如需移除，请回索引详情逐条删除	This module has several single-page references, so it cannot be removed as a group while re-picking pages; to remove them, delete them one by one in the index details
+	该模块含多条单页引用，重选页面中不可更换版本；单页引用保持不变	This module has several single-page references, so its version cannot be changed while re-picking pages; the single-page references are unchanged
+	这一页已被本索引的另一条单页引用占用，未做修改	This page is already referenced by another single-page entry in this index; nothing was changed
+	该版本的整组引用已在本索引中，未做修改	A whole-group reference to this version already exists in this index; nothing was changed
+	单页引用已锁定来源版本，请先恢复整组引用	A single-page reference is locked to its source version; restore the whole-group reference first
+	单页引用已锁定来源版本，如需更换版本请先恢复整组引用	A single-page reference is locked to its source version; to change its version, restore the whole-group reference first
+	单页引用不能设置整组页序，请先恢复整组引用	A single-page reference cannot take a whole-group page order; restore the whole-group reference first

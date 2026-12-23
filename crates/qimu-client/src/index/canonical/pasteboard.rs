@@ -506,13 +506,15 @@ impl App {
     /// new entries; a cut is a true move — within this index
     /// by re-seating the same rows in one commit, across
     /// indexes by committing the target first and the source
-    /// removal second (SS7.3). Version-slot collisions fail
+    /// removal second (SS7.3). Slot collisions fail
     /// the whole paste before any commit (SS7.2, and the
     /// core's per-slot commit validation, rulings 2026-12-06
-    /// 02:15/02:19): same module + same pinned version, or a
-    /// second follow-latest entry of a module. A module's
-    /// OTHER versions never block, and fixed entries never
-    /// block a follow-latest entry, nor the reverse.
+    /// 02:15/02:19): same module + same pinned version, a
+    /// second follow-latest entry of a module, or the same
+    /// single-page reference twice. A module's OTHER
+    /// versions never block, fixed entries never block a
+    /// follow-latest entry nor the reverse, and different
+    /// single pages of one version never block each other.
     fn canonical_paste_entries(
         &mut self,
         index_id: &str,
@@ -530,12 +532,17 @@ impl App {
             ClipOp::Copy => {
                 let taken: Vec<(String, String)> =
                     stored.iter().map(canonical_stored_entry_slot).collect();
-                let candidates: Vec<(String, String)> = entries
-                    .iter()
-                    .map(|e| canonical_entry_slot(&e.module_id, &e.version_id, &e.policy_json))
-                    .collect();
+                // Candidates key by the stored construction
+                // (canonical_clip_entry_slot): a single-page
+                // clip occupies its page:<reference_id> slot,
+                // so two different single pages of one version
+                // paste side by side, while the same single
+                // page pasted back onto itself is refused here
+                // instead of at the core commit.
+                let candidates: Vec<(String, String)> =
+                    entries.iter().map(canonical_clip_entry_slot).collect();
                 if canonical_first_slot_collision(&taken, &candidates).is_some() {
-                    self.msg = "粘贴失败：所复制条目与本索引已有条目占用同一版本槽（同一模块的同一版本、或保持最新，各只能有一条）".to_string();
+                    self.msg = tr("粘贴失败：所复制条目与本索引已有条目占用同一槽位（同一版本、保持最新或同一单页引用，各只能有一条）").to_string();
                     return;
                 }
                 let new_rows: Vec<Value> =
@@ -669,12 +676,13 @@ impl App {
         }
         let taken: Vec<(String, String)> =
             stored.iter().map(canonical_stored_entry_slot).collect();
-        let candidates: Vec<(String, String)> = entries
-            .iter()
-            .map(|e| canonical_entry_slot(&e.module_id, &e.version_id, &e.policy_json))
-            .collect();
+        // Same candidate construction as the copy landing:
+        // single-page clips key their page:<reference_id>
+        // slot, never their source version's fixed slot.
+        let candidates: Vec<(String, String)> =
+            entries.iter().map(canonical_clip_entry_slot).collect();
         if canonical_first_slot_collision(&taken, &candidates).is_some() {
-            self.msg = "粘贴失败：所剪条目与目标索引已有条目占用同一版本槽（同一模块的同一版本、或保持最新，各只能有一条）".to_string();
+            self.msg = tr("粘贴失败：所剪条目与目标索引已有条目占用同一槽位（同一版本、保持最新或同一单页引用，各只能有一条）").to_string();
             return;
         }
         // Source verification by ID (SS6.2) against the

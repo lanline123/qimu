@@ -1317,7 +1317,16 @@ impl App {
                 }
                 ModuleWallAct::BuildToggle(id) => {
                     if let Some(session) = &mut self.build_index {
-                        session.toggle_module(&id);
+                        // A reselect module holding several
+                        // single-page entries cannot toggle:
+                        // its seed picks carry no entry
+                        // identity, so the click would strip
+                        // the whole group. The card names
+                        // the state; the click names the
+                        // way out.
+                        if !session.toggle_module(&id) {
+                            self.msg = tr("该模块含多条单页引用，重选页面中不可整组取消；如需移除，请回索引详情逐条删除").to_string();
+                        }
                     }
                 }
                 ModuleWallAct::InsertToggle { id, ctrl, shift } => {
@@ -2906,6 +2915,24 @@ impl App {
                                                 .as_ref()
                                                 .and_then(|sess| sess.replace.as_ref())
                                                 .is_some_and(|seed| seed.module_id == id);
+                                            // A reselect module
+                                            // holding several
+                                            // single-page entries:
+                                            // its picks carry no
+                                            // entry identity, so
+                                            // its toggle (and its
+                                            // drill re-pin) is
+                                            // disabled and the
+                                            // card says why, in
+                                            // the insert-greyed
+                                            // label's seat.
+                                            let reselect_single_pages = self
+                                                .build_index
+                                                .as_ref()
+                                                .map(|sess| {
+                                                    sess.reselect_single_page_count(&id)
+                                                })
+                                                .unwrap_or(0);
                                             let selected = match session_pick_pos {
                                                 Some(_) => true,
                                                 None if in_session => false,
@@ -3223,6 +3250,22 @@ impl App {
                                                                     "已在索引中"
                                                                 },
                                                             ))
+                                                            .size(11.5)
+                                                            .color(palette_color(TEXT_WEAK)),
+                                                        );
+                                                    }
+                                                    if reselect_single_pages >= 2 {
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                craft_i18n::fmt(
+                                                                    tr("含 {n} 条单页引用，重选时不可整组取消"),
+                                                                    &[(
+                                                                        "n",
+                                                                        &reselect_single_pages
+                                                                            .to_string(),
+                                                                    )],
+                                                                ),
+                                                            )
                                                             .size(11.5)
                                                             .color(palette_color(TEXT_WEAK)),
                                                         );

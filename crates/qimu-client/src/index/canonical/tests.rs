@@ -707,6 +707,65 @@
     }
 
     #[test]
+    fn clip_entry_slots_key_single_pages_by_reference() {
+        // A clipboard candidate keys the same slot its
+        // stored row keys (canonical_clip_entry_slot builds
+        // the stored row and reads it back): two different
+        // single pages of one version are two slots and
+        // paste side by side, while the same single page
+        // pasted back onto itself collides in the pre-check
+        // instead of slipping through to the core commit.
+        let single = |id: &str, reference: &str| {
+            json!({
+                "version_id": "v1",
+                "language": "zh",
+                "policy_json": "{\"mode\":\"locked\"}",
+                "entry_json": json!({
+                    "entry_id": id,
+                    "module_id": "m1",
+                    "version_id": "v1",
+                    "single_page": {
+                        "group_id": "g1",
+                        "reference_id": reference,
+                        "page_id": format!("p-{reference}"),
+                        "slot": 0,
+                    },
+                }).to_string(),
+            })
+        };
+        let page_a = single("e-a", "ref-a");
+        let page_b = single("e-b", "ref-b");
+        let clip_a = canonical_clip_entry(&page_a);
+        let clip_b = canonical_clip_entry(&page_b);
+        assert_eq!(
+            canonical_clip_entry_slot(&clip_a),
+            ("m1".to_string(), "page:ref-a".to_string())
+        );
+        assert_eq!(
+            canonical_clip_entry_slot(&clip_a),
+            canonical_stored_entry_slot(&page_a),
+            "candidate and stored constructions agree"
+        );
+        let taken = vec![canonical_stored_entry_slot(&page_a)];
+        assert_eq!(
+            canonical_first_slot_collision(&taken, &[canonical_clip_entry_slot(&clip_b)]),
+            None,
+            "a different single page of the same version does not collide"
+        );
+        assert_eq!(
+            canonical_first_slot_collision(&taken, &[canonical_clip_entry_slot(&clip_a)]),
+            Some(("m1".to_string(), "page:ref-a".to_string())),
+            "the same single page pasted back onto itself collides"
+        );
+        // A whole-group clip still keys its version slot.
+        let whole = entry("e-w", "v1", "{\"mode\":\"locked\"}");
+        assert_eq!(
+            canonical_clip_entry_slot(&canonical_clip_entry(&whole)),
+            ("m1".to_string(), "fixed:v1".to_string())
+        );
+    }
+
+    #[test]
     fn slot_collision_blocks_only_the_same_slot() {
         // The paste-layer duplicate check (acceptance 4/6 at
         // this layer): a candidate fails only when its exact
