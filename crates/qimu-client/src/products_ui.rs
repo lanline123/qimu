@@ -77,7 +77,7 @@ fn pd_latest_formal(versions: &[Value]) -> Option<(String, String)> {
 /// ever placeholders the batch's home group, so this
 /// face keeps its own seat state (egui temp data, keyed
 /// per wall) instead of widening the shared machine.
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 enum PdDragPlaceholder {
     #[default]
     Unset,
