@@ -56,6 +56,405 @@ fn pd_latest_formal(versions: &[Value]) -> Option<(String, String)> {
         .map(|v| (s(v, "id"), s(v, "number")))
 }
 
+/// The cross-folder wall drag seat the product wall and
+/// the product-material wall share (user report
+/// 2026-12-24, the #20 / #30 caliber carried to both
+/// product faces): the placeholder seat carries its
+/// target folder — `Shown(folder, before)` inserts the
+/// placeholder slots in `folder`'s group (None = the
+/// unfiled group) in front of `before` (None = the
+/// group's end) and removes the dragged cards from
+/// every group's display, so the source group collapses
+/// and the target group opens the slots; a drop there
+/// re-files and seats in one motion. `Unset` stands
+/// between the press and the arm (and for a batch
+/// spanning folders before the pointer names a landing);
+/// `Withdrawn` is the pointer standing outside every
+/// landing (the sidebar / material tree, off the wall)
+/// — the dragged cards stand back in place washed and
+/// no placeholder shows, so a release there lands
+/// nothing on the wall. The shared dragfloat seat only
+/// ever placeholders the batch's home group, so this
+/// face keeps its own seat state (egui temp data, keyed
+/// per wall) instead of widening the shared machine.
+#[derive(Clone, PartialEq, Eq, Default)]
+enum PdDragPlaceholder {
+    #[default]
+    Unset,
+    Shown(Option<String>, Option<String>),
+    Withdrawn,
+}
+
+/// One wall's drag bookkeeping: the batch the standing
+/// seat belongs to (a seat an earlier drag left never
+/// seeds a new one), the placeholder seat and its
+/// hysteresis anchor, and the previous render's
+/// geometry the candidate resolves against — the
+/// staying cards' layout rects with their folders, the
+/// section blocks (made contiguous, so the gap between
+/// sections belongs to the section above it), and the
+/// shown placeholder slots' rects (the keep zone: a
+/// pointer standing on the opened slots keeps the seat
+/// that opened them). Geometry is stored on every
+/// render, drag or not, so the frame a drag arms
+/// already judges against where the cards stand.
+#[derive(Clone, Default)]
+struct PdDragWallState {
+    dragged: Vec<String>,
+    placeholder: PdDragPlaceholder,
+    anchor: Option<egui::Pos2>,
+    cards: Vec<(String, Option<String>, egui::Rect)>,
+    blocks: Vec<(Option<String>, egui::Rect)>,
+    placeholders: Vec<egui::Rect>,
+}
+
+/// What one render of a wall drag shows and lands:
+/// `shown` is the placeholder seat this frame renders,
+/// `drop` the seat a release this frame lands (the
+/// shown seat while the pointer still stands on a
+/// landing, the candidate as the fallback for a
+/// same-frame jump into a group where no placeholder
+/// stood yet — the #30 release rule).
+#[derive(Clone, Default)]
+struct PdDragWallFrame {
+    shown: Option<(Option<String>, Option<String>)>,
+    drop: Option<(Option<String>, Option<String>)>,
+}
+
+fn pd_drag_wall_id(key: &str) -> egui::Id {
+    egui::Id::new(("pd-drag-wall", key.to_string()))
+}
+
+fn pd_drag_wall_load(ui: &egui::Ui, key: &str) -> PdDragWallState {
+    ui.data_mut(|d| d.get_temp::<PdDragWallState>(pd_drag_wall_id(key)))
+        .unwrap_or_default()
+}
+
+fn pd_drag_wall_save(ui: &egui::Ui, key: &str, state: PdDragWallState) {
+    ui.data_mut(|d| d.insert_temp(pd_drag_wall_id(key), state));
+}
+
+/// Leave this render's geometry for the next frame's
+/// candidate, keeping the standing seat untouched.
+fn pd_drag_wall_geometry(
+    ui: &egui::Ui,
+    key: &str,
+    cards: Vec<(String, Option<String>, egui::Rect)>,
+    blocks: Vec<(Option<String>, egui::Rect)>,
+    placeholders: Vec<egui::Rect>,
+) {
+    let mut state = pd_drag_wall_load(ui, key);
+    state.cards = cards;
+    // Contiguous blocks: the inter-section gap reads as
+    // the upper section's append ground, never as the
+    // seam target's below-the-wall fallback (which would
+    // seat the last group from a gap mid-wall).
+    let mut blocks = blocks;
+    for at in 0..blocks.len().saturating_sub(1) {
+        let next_top = blocks[at + 1].1.top();
+        if blocks[at].1.bottom() < next_top {
+            blocks[at].1.max.y = next_top;
+        }
+    }
+    state.blocks = blocks;
+    state.placeholders = placeholders;
+    pd_drag_wall_save(ui, key, state);
+}
+
+/// No drag stands on this wall: retire the seat, keep
+/// the geometry fresh for the frame one arms.
+fn pd_drag_wall_idle(ui: &egui::Ui, key: &str) {
+    let mut state = pd_drag_wall_load(ui, key);
+    if !state.dragged.is_empty()
+        || state.placeholder != PdDragPlaceholder::Unset
+    {
+        state.dragged.clear();
+        state.placeholder = PdDragPlaceholder::Unset;
+        state.anchor = None;
+        pd_drag_wall_save(ui, key, state);
+    }
+}
+
+/// The seat the dragged batch stands on before it
+/// moves, inside its home group: in front of the first
+/// non-dragged card behind it, or the group's end.
+fn pd_drag_home_before(group: &[String], dragged: &[String]) -> Option<String> {
+    let last = group.iter().rposition(|id| dragged.contains(id))?;
+    group[last + 1..]
+        .iter()
+        .find(|id| !dragged.contains(id))
+        .cloned()
+}
+
+/// A candidate `before` naming a dragged card itself
+/// (the pointer over the batch's own standing place)
+/// reads as the seat behind the batch in that group; a
+/// `before` the target group no longer holds (stale
+/// geometry) reads as the group's end.
+fn pd_drag_normalize_before(
+    group: &[String],
+    dragged: &[String],
+    before: Option<String>,
+) -> Option<String> {
+    match before {
+        Some(id) if dragged.contains(&id) => {
+            let at = group.iter().position(|g| g == &id).unwrap_or(0);
+            group[at + 1..]
+                .iter()
+                .find(|g| !dragged.contains(g))
+                .cloned()
+        }
+        Some(id) if group.contains(&id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Settle the next placeholder state from this frame's
+/// candidate (the #30 hysteresis, kept local with the
+/// seat): while the candidate agrees with the shown
+/// seat the anchor follows the pointer; while it
+/// disagrees the seat stands until the pointer travels
+/// past the dead zone from the anchor, damping the
+/// geometry feedback of the placeholder shifting the
+/// cards under a resting pointer.
+fn pd_drag_next_placeholder(
+    current: &PdDragPlaceholder,
+    anchor: Option<egui::Pos2>,
+    candidate: Option<(Option<String>, Option<String>)>,
+    pos: egui::Pos2,
+) -> (PdDragPlaceholder, Option<egui::Pos2>) {
+    let held =
+        anchor.is_some_and(|anchor| pos.distance(anchor) < 8.0);
+    match candidate {
+        Some((folder, before)) => match current {
+            PdDragPlaceholder::Shown(f, b) if *f == folder && *b == before => {
+                (PdDragPlaceholder::Shown(folder, before), Some(pos))
+            }
+            PdDragPlaceholder::Shown(..) | PdDragPlaceholder::Withdrawn
+                if held =>
+            {
+                (current.clone(), anchor)
+            }
+            _ => (PdDragPlaceholder::Shown(folder, before), Some(pos)),
+        },
+        None => match current {
+            PdDragPlaceholder::Shown(..) if held => {
+                (current.clone(), anchor)
+            }
+            PdDragPlaceholder::Withdrawn => {
+                (PdDragPlaceholder::Withdrawn, anchor)
+            }
+            _ => (PdDragPlaceholder::Withdrawn, Some(pos)),
+        },
+    }
+}
+
+/// The seat candidate under the pointer, over the
+/// previous render's geometry: the shared seam target
+/// across every presented group (empty groups and the
+/// unfiled group included — their blocks are landings),
+/// filtered to the folders this batch may land in
+/// (`allowed`), with the shown placeholder slots as a
+/// keep zone. Outside the wall clip, left of the wall
+/// (the sidebar / material tree), above the first
+/// section or well below the last, there is no landing.
+fn pd_drag_candidate(
+    state: &PdDragWallState,
+    groups: &[(Option<String>, Vec<String>)],
+    dragged: &[String],
+    allowed: &dyn Fn(&Option<String>) -> bool,
+    pos: egui::Pos2,
+    clip: egui::Rect,
+) -> Option<(Option<String>, Option<String>)> {
+    if !clip.contains(pos) || state.blocks.is_empty() {
+        return None;
+    }
+    let left = state
+        .blocks
+        .iter()
+        .map(|(_, r)| r.left())
+        .fold(f32::INFINITY, f32::min);
+    let right = state
+        .blocks
+        .iter()
+        .map(|(_, r)| r.right())
+        .fold(f32::NEG_INFINITY, f32::max);
+    let top = state.blocks[0].1.top();
+    let bottom = state
+        .blocks
+        .iter()
+        .map(|(_, r)| r.bottom())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if pos.x < left - 14.0
+        || pos.x > right + 14.0
+        || pos.y < top - 14.0
+        || pos.y > bottom + 64.0
+    {
+        return None;
+    }
+    if state.placeholders.iter().any(|r| r.contains(pos)) {
+        if let PdDragPlaceholder::Shown(folder, before) = &state.placeholder {
+            if allowed(folder) {
+                return Some((folder.clone(), before.clone()));
+            }
+        }
+    }
+    let (folder, before) =
+        drag_seam_target(&state.cards, &state.blocks, pos, None)?;
+    if !allowed(&folder) {
+        return None;
+    }
+    let group: Vec<String> = groups
+        .iter()
+        .find(|(f, _)| *f == folder)
+        .map(|(_, ids)| ids.clone())
+        .unwrap_or_default();
+    Some((
+        folder,
+        pd_drag_normalize_before(&group, dragged, before),
+    ))
+}
+
+/// Begin one wall render under an armed drag: settle
+/// the placeholder seat this frame shows (a fresh batch
+/// seats at its home place when it stands in one group,
+/// so the wall does not jump as the float lifts; a
+/// spanning batch seats where the pointer first names a
+/// landing, re-homing every stray on the drop) and, on
+/// the release frame, the seat the drop lands.
+fn pd_drag_wall_begin(
+    ui: &egui::Ui,
+    key: &str,
+    dragged: &[String],
+    groups: &[(Option<String>, Vec<String>)],
+    allowed: impl Fn(&Option<String>) -> bool,
+) -> PdDragWallFrame {
+    let pos =
+        ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+    let released = ui.input(|i| i.pointer.any_released());
+    let mut state = pd_drag_wall_load(ui, key);
+    if state.dragged != dragged {
+        state.dragged = dragged.to_vec();
+        state.anchor = pos;
+        let homes: Vec<&(Option<String>, Vec<String>)> = groups
+            .iter()
+            .filter(|(_, ids)| ids.iter().any(|id| dragged.contains(id)))
+            .collect();
+        state.placeholder = if homes.len() == 1
+            && dragged.iter().all(|id| homes[0].1.contains(id))
+        {
+            PdDragPlaceholder::Shown(
+                homes[0].0.clone(),
+                pd_drag_home_before(&homes[0].1, dragged),
+            )
+        } else {
+            PdDragPlaceholder::Unset
+        };
+    }
+    let shown_seat = match &state.placeholder {
+        PdDragPlaceholder::Shown(folder, before) => {
+            Some((folder.clone(), before.clone()))
+        }
+        _ => None,
+    };
+    let candidate = if state.blocks.is_empty() {
+        shown_seat.clone().filter(|(folder, _)| allowed(folder))
+    } else {
+        pos.and_then(|pos| {
+            pd_drag_candidate(
+                &state,
+                groups,
+                dragged,
+                &allowed,
+                pos,
+                ui.clip_rect(),
+            )
+        })
+    };
+    if released {
+        let drop = candidate.as_ref().map(|candidate| {
+            shown_seat
+                .clone()
+                .filter(|(folder, _)| allowed(folder))
+                .unwrap_or_else(|| candidate.clone())
+        });
+        let frame = PdDragWallFrame {
+            shown: drop.clone(),
+            drop,
+        };
+        state.dragged.clear();
+        state.placeholder = PdDragPlaceholder::Unset;
+        state.anchor = None;
+        pd_drag_wall_save(ui, key, state);
+        return frame;
+    }
+    match pos {
+        Some(pos) => {
+            let (placeholder, anchor) = pd_drag_next_placeholder(
+                &state.placeholder,
+                state.anchor,
+                candidate,
+                pos,
+            );
+            state.placeholder = placeholder;
+            state.anchor = anchor;
+        }
+        None => {
+            state.placeholder = PdDragPlaceholder::Withdrawn;
+            state.anchor = None;
+        }
+    }
+    let shown = match &state.placeholder {
+        PdDragPlaceholder::Shown(folder, before) => {
+            Some((folder.clone(), before.clone()))
+        }
+        _ => None,
+    };
+    pd_drag_wall_save(ui, key, state);
+    PdDragWallFrame { shown, drop: None }
+}
+
+/// One group's display slots under the shown seat: the
+/// dragged cards leave every group, the seat's group
+/// opens one placeholder slot per dragged card at the
+/// seat, the rest yield behind it. No seat shown
+/// (withdrawn, a spanning batch before its first
+/// landing): plain rows, the dragged cards standing
+/// washed in place.
+fn pd_drag_slots<'a>(
+    group: &'a [Value],
+    dragged: &[String],
+    seat: Option<&(Option<String>, Option<String>)>,
+    folder: &Option<String>,
+) -> Vec<Option<&'a Value>> {
+    match seat {
+        Some((seat_folder, before)) => {
+            let staying: Vec<&Value> = group
+                .iter()
+                .filter(|row| !dragged.contains(&s(row, "id")))
+                .collect();
+            if seat_folder == folder {
+                let at = match before {
+                    Some(before) => staying
+                        .iter()
+                        .position(|row| s(row, "id") == *before)
+                        .unwrap_or(staying.len()),
+                    None => staying.len(),
+                };
+                let mut slots: Vec<Option<&Value>> =
+                    staying.into_iter().map(Some).collect();
+                for k in 0..dragged.len() {
+                    slots.insert(at + k, None);
+                }
+                slots
+            } else {
+                staying.into_iter().map(Some).collect()
+            }
+        }
+        None => group.iter().map(Some).collect(),
+    }
+}
+
 impl App {
     /// Refresh the product list + folder caches. Runs when
     /// the page's stale flag is set (page entry, toolbar
@@ -1013,7 +1412,7 @@ impl App {
                 )
             }
         };
-        let groups: Vec<(
+        let mut groups: Vec<(
             Option<String>,
             Option<String>,
             Option<String>,
@@ -1048,6 +1447,21 @@ impl App {
             )
         })
         .collect();
+        // The unfiled group heads the wall only while it
+        // holds products; under an armed drag it stands
+        // even empty, so the folder-less seat is a
+        // landing like any empty folder (the cross-folder
+        // caliber) — the filter anchor's subtree keeps
+        // narrowing it away.
+        if self.products.folder_filter.is_none()
+            && matches!(&self.products.drag_press, Some(seat) if seat.armed())
+            && !groups.iter().any(|(gfid, _, _, _, _)| gfid.is_none())
+        {
+            groups.insert(
+                0,
+                (None, Some(tr("未分组").to_string()), None, 0, Vec::new()),
+            );
+        }
         // The empty-folder placeholder's create intent,
         // spent after the render (the #20 discipline: the
         // intent seats the create form's folder, which
@@ -1105,11 +1519,104 @@ impl App {
                                 );
                             }
                         }
-                        // S4 seam geometry beside the render.
+                        // The cross-folder drag seat (user
+                        // report 2026-12-24, the #20 / #30
+                        // caliber): the placeholder carries
+                        // its target folder, the source
+                        // group collapses and the target
+                        // group opens the slots, empty
+                        // groups and the unfiled group land
+                        // too. A batch carrying a product
+                        // whose folder is not ours to rewrite
+                        // (pd_order_editable — a dispatched
+                        // or another member's product) never
+                        // re-files: its landing stays inside
+                        // the batch's common folder and
+                        // reseats only the personal seat
+                        // list, the standing all-editable
+                        // split read as a landing filter —
+                        // the placeholder never promises a
+                        // folder the drop cannot write. A
+                        // spanning batch with such a card
+                        // has no common folder and no wall
+                        // landing.
+                        let dragged: Vec<String> = self
+                            .products
+                            .drag_press
+                            .as_ref()
+                            .filter(|seat| seat.armed())
+                            .map(|seat| seat.ids.clone())
+                            .unwrap_or_default();
+                        let drag_armed = !dragged.is_empty();
+                        let group_id_list: Vec<(Option<String>, Vec<String>)> =
+                            groups
+                                .iter()
+                                .map(|(gfid, _, _, _, group)| {
+                                    (
+                                        gfid.clone(),
+                                        group
+                                            .iter()
+                                            .map(|p| s(p, "id"))
+                                            .collect(),
+                                    )
+                                })
+                                .collect();
+                        let all_editable = dragged.iter().all(|id| {
+                            self.products
+                                .items
+                                .iter()
+                                .find(|p| s(p, "id") == *id)
+                                .is_some_and(|p| self.pd_order_editable(p))
+                        });
+                        let common_folder: Option<Option<String>> = {
+                            let homes: Vec<&Option<String>> = group_id_list
+                                .iter()
+                                .filter(|(_, ids)| {
+                                    ids.iter()
+                                        .any(|id| dragged.contains(id))
+                                })
+                                .map(|(folder, _)| folder)
+                                .collect();
+                            if homes.len() == 1
+                                && dragged.iter().all(|id| {
+                                    group_id_list.iter().any(|(_, ids)| {
+                                        ids.contains(id)
+                                    })
+                                })
+                            {
+                                Some(homes[0].clone())
+                            } else {
+                                None
+                            }
+                        };
+                        let drag_frame = if drag_armed {
+                            pd_drag_wall_begin(
+                                ui,
+                                "products-wall",
+                                &dragged,
+                                &group_id_list,
+                                |folder| {
+                                    group_id_list
+                                        .iter()
+                                        .any(|(f, _)| f == folder)
+                                        && (all_editable
+                                            || common_folder.as_ref()
+                                                == Some(folder))
+                                },
+                            )
+                        } else {
+                            pd_drag_wall_idle(ui, "products-wall");
+                            PdDragWallFrame::default()
+                        };
+                        // S4 seam geometry beside the render,
+                        // and the drag candidate's geometry
+                        // for the next frame (staying cards,
+                        // section blocks, placeholder slots).
                         let mut seam_cards: Vec<(String, Option<String>, egui::Rect)> =
                             Vec::new();
                         let mut seam_blocks: Vec<(Option<String>, egui::Rect)> = Vec::new();
                         let mut seam_empty: Vec<(Option<String>, egui::Rect)> = Vec::new();
+                        let mut placeholder_rects: Vec<egui::Rect> = Vec::new();
                         for (gi, (gfid, name, note, depth, group)) in
                             groups.iter().enumerate()
                         {
@@ -1167,11 +1674,15 @@ impl App {
                             // list (a folder whose
                             // products the search hid is
                             // not empty), never for the
-                            // unfiled group.
+                            // unfiled group, and never
+                            // while the drag seat stands in
+                            // this group (the placeholder
+                            // slots are its face then).
                             if self.products.folder_filter.is_none()
                                 && self.products.search.trim().is_empty()
                                 && gfid.is_some()
                                 && group.is_empty()
+                                && !matches!(&drag_frame.shown, Some((f, _)) if f == gfid)
                             {
                                 let (_rect, want_new, _want_import) =
                                     empty_placeholder_card(
@@ -1194,150 +1705,92 @@ impl App {
                             // standing spacing.
                             let prev_spacing = ui.spacing().item_spacing;
                             ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
-                            let sec_start = self.products.frame_rects.len();
-                            // The placeholder grid (drag-float
-                            // batch, user ruling 2026-12-21):
-                            // the dragged batch leaves its home
-                            // folder section, a placeholder slot
-                            // stands at the seat the pointer
-                            // indicates, the other cards shift
-                            // aside. Other sections render as
-                            // always — the reorder never leaves
-                            // its home section.
-                            let group_ids: Vec<String> =
-                                group.iter().map(|p| s(p, "id")).collect();
-                            let rect_key = format!(
-                                "products-rects:{}",
-                                gfid.clone().unwrap_or_default()
+                            let slots = pd_drag_slots(
+                                group,
+                                &dragged,
+                                drag_frame.shown.as_ref(),
+                                gfid,
                             );
-                            let dragged: Vec<String> = self
-                                .products
-                                .drag_press
-                                .as_ref()
-                                .filter(|seat| seat.armed())
-                                .map(|seat| seat.ids.clone())
-                                .unwrap_or_default();
-                            let slots = if dragged.is_empty() {
-                                None
-                            } else {
-                                dragfloat_begin(
-                                    ui,
-                                    &rect_key,
-                                    "products-order",
-                                    &group_ids,
-                                    &dragged,
-                                    false,
-                                )
-                            };
-                            match slots {
-                                Some(slots) => {
-                                    let by_id: std::collections::HashMap<
-                                        &str,
-                                        &Value,
-                                    > = group_ids
-                                        .iter()
-                                        .map(String::as_str)
-                                        .zip(group.iter())
-                                        .collect();
-                                    let card_h =
-                                        card_height(width);
-                                    let mut layout: Vec<(String, egui::Rect)> =
-                                        Vec::new();
-                                    for row in slots.chunks(columns.max(1)) {
-                                        ui.horizontal_top(|ui| {
-                                            for slot in row {
-                                                match slot {
-                                                    Some(id) => {
-                                                        if let Some(prod) =
-                                                            by_id.get(id.as_str())
-                                                        {
-                                                            let this = &mut *self;
-                                                            let (rect, _) =
-                                                                dragfloat_slot(
-                                                                    ui,
-                                                                    egui::vec2(
-                                                                        width, card_h,
-                                                                    ),
-                                                                    id,
-                                                                    |ui| {
-                                                                        this.pd_product_card(
-                                                                            ui, prod,
-                                                                            width,
-                                                                            &order,
-                                                                        )
-                                                                    },
-                                                                );
-                                                            layout.push((
-                                                                id.clone(),
-                                                                rect,
-                                                            ));
-                                                        }
-                                                    }
-                                                    None => {
-                                                        let rect =
-                                                            dragfloat_placeholder_slot(
+                            let card_h = card_height(width);
+                            for row in slots.chunks(columns.max(1)) {
+                                ui.horizontal_top(|ui| {
+                                    for slot in row {
+                                        match slot {
+                                            Some(prod) => {
+                                                let card_id = s(prod, "id");
+                                                let rect =
+                                                    if drag_frame.shown.is_some() {
+                                                        let this = &mut *self;
+                                                        let (rect, _) =
+                                                            dragfloat_slot(
                                                                 ui,
                                                                 egui::vec2(
                                                                     width, card_h,
                                                                 ),
+                                                                &card_id,
+                                                                |ui| {
+                                                                    this.pd_product_card(
+                                                                        ui, prod,
+                                                                        width,
+                                                                        &order,
+                                                                    )
+                                                                },
                                                             );
-                                                        self.products
+                                                        this.products
                                                             .frame_rects
                                                             .push(rect);
-                                                        if let Some(first) =
-                                                            dragged.first()
-                                                        {
-                                                            layout.push((
-                                                                first.clone(),
-                                                                rect,
-                                                            ));
-                                                        }
-                                                    }
+                                                        rect
+                                                    } else {
+                                                        self.pd_product_card(
+                                                            ui, prod, width,
+                                                            &order,
+                                                        );
+                                                        self.products
+                                                            .frame_rects
+                                                            .last()
+                                                            .copied()
+                                                            .unwrap_or(
+                                                                egui::Rect::NOTHING,
+                                                            )
+                                                    };
+                                                seam_cards.push((
+                                                    card_id,
+                                                    gfid.clone(),
+                                                    rect,
+                                                ));
+                                                sec_bottom =
+                                                    sec_bottom.max(rect.bottom());
+                                                if sec_top.is_none() {
+                                                    sec_top = Some(rect.top());
+                                                    sec_left = rect.left();
+                                                    sec_right = rect.right();
                                                 }
                                             }
-                                        });
-                                    }
-                                    dragfloat_store_rects(ui, &rect_key, layout);
-                                }
-                                None => {
-                                    for row in group.chunks(columns.max(1)) {
-                                        ui.horizontal_top(|ui| {
-                                            for p in row {
-                                                self.pd_product_card(
-                                                    ui, p, width, &order,
-                                                );
+                                            None => {
+                                                let rect =
+                                                    dragfloat_placeholder_slot(
+                                                        ui,
+                                                        egui::vec2(
+                                                            width, card_h,
+                                                        ),
+                                                    );
+                                                self.products
+                                                    .frame_rects
+                                                    .push(rect);
+                                                placeholder_rects.push(rect);
+                                                sec_bottom =
+                                                    sec_bottom.max(rect.bottom());
+                                                if sec_top.is_none() {
+                                                    sec_top = Some(rect.top());
+                                                    sec_left = rect.left();
+                                                    sec_right = rect.right();
+                                                }
                                             }
-                                        });
+                                        }
                                     }
-                                    let rects: Vec<egui::Rect> = self
-                                        .products
-                                        .frame_rects[sec_start..]
-                                        .to_vec();
-                                    if rects.len() == group.len() {
-                                        dragfloat_store_rects(
-                                            ui,
-                                            &rect_key,
-                                            group_ids
-                                                .into_iter()
-                                                .zip(rects)
-                                                .collect(),
-                                        );
-                                    }
-                                }
+                                });
                             }
                             ui.spacing_mut().item_spacing = prev_spacing;
-                            for (prod, rect) in group
-                                .iter()
-                                .zip(self.products.frame_rects[sec_start..].iter())
-                            {
-                                seam_cards.push((s(prod, "id"), gfid.clone(), *rect));
-                                sec_bottom = sec_bottom.max(rect.bottom());
-                                if sec_top.is_none() {
-                                    sec_top = Some(rect.top());
-                                    sec_left = rect.left();
-                                    sec_right = rect.right();
-                                }
-                            }
                             if let Some(top) = sec_top {
                                 seam_blocks.push((
                                     gfid.clone(),
@@ -1348,6 +1801,13 @@ impl App {
                                 ));
                             }
                         }
+                        pd_drag_wall_geometry(
+                            ui,
+                            "products-wall",
+                            seam_cards.clone(),
+                            seam_blocks.clone(),
+                            placeholder_rects,
+                        );
                         // The insertion-seam seat (S4
                         // partitioned seat): gap click
                         // locates, hover previews, empty
@@ -1362,10 +1822,6 @@ impl App {
                             key_prefix: "product-wall:".to_string(),
                             fallback: None,
                         };
-                        let drag_armed = matches!(
-                            &self.products.drag_press,
-                            Some(p) if p.armed()
-                        );
                         let seam_located = !drag_armed
                             && partitioned_seam_seat(
                                 ui,
@@ -1375,120 +1831,93 @@ impl App {
                                 &seam_cfg,
                                 &mut self.page_ref.target,
                             );
-                        // The card drag's resolve (line B):
-                        // the shared partitioned resolve
-                        // restricted to the batch's home
-                        // folder section, landed through
-                        // the unified reorder seat (own
-                        // data, the sort column rewrites).
+                        // The card drag's landing: the seat
+                        // the placeholder showed, landed as
+                        // (folder, before) — re-file first
+                        // through the detail edit face's
+                        // PATCH channel, then seat in the
+                        // flat sort order (the sort column's
+                        // semantics are unchanged: seating
+                        // in front of a target-group card,
+                        // or at the list end for a group
+                        // append, is last-or-before within
+                        // that group once the folder is
+                        // written). The folder write stands
+                        // even when the flat order does not
+                        // move (the batch already stood in
+                        // front of the target seat).
                         if let Some(seat) =
                             self.products.drag_press.clone().filter(|s| s.armed())
                         {
-                            // The home section reads off the
-                            // groups, not the rect zip: while
-                            // the placeholder stands the dragged
-                            // cards leave the render (drag-float
-                            // batch).
-                            let home = groups.iter().find_map(
-                                |(gfid, _, _, _, group)| {
-                                    group
-                                        .iter()
-                                        .any(|p| {
-                                            seat.ids
-                                                .iter()
-                                                .any(|t| t == &s(p, "id"))
-                                        })
-                                        .then(|| gfid.clone())
-                                },
-                            );
-                            if let Some(home) = home {
-                                // The placeholder seat is the
-                                // drop; the float is the card
-                                // itself. No placeholder (the
-                                // batch's section off this
-                                // render) keeps the shared
-                                // partitioned seam, ghost-free.
-                                self.pd_paint_product_float(ui, &seat);
-                                let drop_before =
-                                    match dragfloat_active_before_for(
-                                        ui,
-                                        "products-order",
-                                        &seat.ids,
-                                    ) {
-                                        Some(before) => {
-                                            let inside = ui
-                                                .input(|i| {
-                                                    i.pointer
-                                                        .interact_pos()
-                                                        .or_else(|| {
-                                                            i.pointer.hover_pos()
-                                                        })
-                                                })
-                                                .is_some_and(|pos| {
-                                                    ui.clip_rect().contains(pos)
-                                                });
-                                            if inside
-                                                && ui.input(|i| {
-                                                    i.pointer.any_released()
-                                                })
-                                            {
-                                                dragfloat_clear(
-                                                    ui,
-                                                    "products-order",
-                                                );
-                                                Some(before)
-                                            } else {
-                                                None
+                            self.pd_paint_product_float(ui, &seat);
+                            if let Some((folder, before)) =
+                                drag_frame.drop.clone()
+                            {
+                                // The full display order
+                                // (personal seats over the
+                                // catalog order), so the
+                                // landing seats against
+                                // what the wall shows.
+                                let current: Vec<String> = self
+                                    .apply_personal_seats(
+                                        "products:personal",
+                                        self.products.items.clone(),
+                                        |p| s(p, "id"),
+                                    )
+                                    .iter()
+                                    .map(|p| s(p, "id"))
+                                    .collect();
+                                if all_editable {
+                                    let target =
+                                        folder.clone().unwrap_or_default();
+                                    let mut patched = false;
+                                    let mut failure: Option<String> = None;
+                                    for id in &seat.ids {
+                                        let cur = self
+                                            .products
+                                            .items
+                                            .iter()
+                                            .find(|p| s(p, "id") == *id)
+                                            .map(|p| s(p, "folder_id"))
+                                            .unwrap_or_default();
+                                        if cur == target {
+                                            continue;
+                                        }
+                                        let body = match &folder {
+                                            Some(fid) => {
+                                                json!({ "folder_id": fid })
+                                            }
+                                            None => json!({
+                                                "folder_id": Value::Null
+                                            }),
+                                        };
+                                        match self.call_work(
+                                            "PATCH",
+                                            &format!("/v1/products/{id}"),
+                                            Some(body),
+                                        ) {
+                                            Ok(_) => patched = true,
+                                            Err(e) => {
+                                                failure = Some(e);
+                                                break;
                                             }
                                         }
-                                        None => partitioned_drag_resolve(
-                                            ui,
-                                            &seat,
-                                            &seam_cards,
-                                            &seam_blocks,
-                                            &seam_empty,
-                                            &home,
-                                            false,
-                                        ),
-                                    };
-                                if let Some(before) = drop_before {
-                                    // The full display order
-                                    // (personal seats over the
-                                    // catalog order), so the
-                                    // landing seats against
-                                    // what the wall shows.
-                                    let current: Vec<String> = self
-                                        .apply_personal_seats(
-                                            "products:personal",
-                                            self.products.items.clone(),
-                                            |p| s(p, "id"),
+                                    }
+                                    if let Some(e) = failure {
+                                        // Cards already re-filed
+                                        // stand; the seat write
+                                        // does not run on a
+                                        // half-moved batch.
+                                        self.products.stale = true;
+                                        self.msg =
+                                            format!("移动产品失败：{e}");
+                                    } else {
+                                        let reseat = reorder_next(
+                                            &current,
+                                            &seat.ids,
+                                            before.as_deref(),
                                         )
-                                        .iter()
-                                        .map(|p| s(p, "id"))
-                                        .collect();
-                                    // Own data rewrites the
-                                    // sort column; a batch
-                                    // carrying a dispatched
-                                    // (admin) or another
-                                    // member's product is
-                                    // read-only data and
-                                    // reseats only the
-                                    // personal seat list
-                                    // (tail line A -- the
-                                    // catalog order is the
-                                    // admin's, this client's
-                                    // view order is its own).
-                                    let all_editable =
-                                        seat.ids.iter().all(|id| {
-                                            self.products
-                                                .items
-                                                .iter()
-                                                .find(|p| s(p, "id") == *id)
-                                                .is_some_and(|p| {
-                                                    self.pd_order_editable(p)
-                                                })
-                                        });
-                                    let landed = if all_editable {
+                                        .is_some();
                                         let ok = self.reorder(
                                             "products",
                                             &current,
@@ -1508,19 +1937,36 @@ impl App {
                                                 before.as_deref(),
                                             );
                                         }
-                                        ok
-                                    } else {
-                                        self.reorder(
-                                            "products:personal",
-                                            &current,
-                                            &seat.ids,
-                                            before.as_deref(),
-                                        )
-                                    };
-                                    if landed {
-                                        self.msg =
-                                            format!("已移动 {} 个产品", seat.ids.len());
+                                        if patched {
+                                            self.products.stale = true;
+                                        }
+                                        if reseat && !ok {
+                                            // The reorder's own
+                                            // failure message
+                                            // stands.
+                                        } else if patched || ok {
+                                            self.msg = format!(
+                                                "已移动 {} 个产品",
+                                                seat.ids.len()
+                                            );
+                                        }
                                     }
+                                } else if self.reorder(
+                                    "products:personal",
+                                    &current,
+                                    &seat.ids,
+                                    before.as_deref(),
+                                ) {
+                                    // Read-only data: the
+                                    // personal seat list only,
+                                    // the folder never writes
+                                    // (the landing filter kept
+                                    // the seat in the common
+                                    // folder).
+                                    self.msg = format!(
+                                        "已移动 {} 个产品",
+                                        seat.ids.len()
+                                    );
                                 }
                             }
                         }
@@ -2150,26 +2596,20 @@ impl App {
         // so its drop reseats only this client's personal
         // seat list (pd_order_editable / pd_wall) -- the
         // card still drags, the landing splits on
-        // ownership. The batch stays inside the pressed
-        // card's folder section, the #20 partition
-        // discipline; pd_wall resolves the drop against
-        // the seam geometry.
+        // ownership. The batch is the effective selection across
+        // the whole wall (2026-12-24): a selection
+        // spanning folders travels whole and re-homes
+        // whole at the drop seat; pd_wall resolves the
+        // (folder, before) landing.
         let drag_editable = self.pd_order_editable(p);
         if matches!(&self.products.drag_press, Some(seat) if seat.carries(&id)) {
             paint_armed_wash(ui, resp.response.rect);
         }
         if self.products.drag_press.is_none() {
             if let Some((origin_pos, now)) = press_hit(ui, resp.response.rect) {
-                let folder = s(p, "folder_id");
-                let group_order: Vec<String> = self
-                    .pd_filtered_items()
-                    .iter()
-                    .filter(|x| s(x, "folder_id") == folder)
-                    .map(|x| s(x, "id"))
-                    .collect();
                 let effective =
                     effective_selection(&self.products.selected, &self.products.multi);
-                let ids = dragged_set(&effective, &group_order, &id);
+                let ids = dragged_set(&effective, order, &id);
                 self.products.drag_press = Some(CardDragSeat::new(
                     ids,
                     name.clone(),
@@ -3743,150 +4183,168 @@ impl App {
                 ui.scroll_to_cursor(Some(egui::Align::TOP));
             }
             let material_top = ui.cursor().top();
-            let mut mat_blocks: Vec<(Option<String>, egui::Rect)> = Vec::new();
-            for (fid, name, depth, rows) in &sections {
-                let hdr = group_header(ui, name, None, *depth, |_| {});
-                mat_blocks.push((
-                    if fid.is_empty() {
-                        None
-                    } else {
-                        Some(fid.clone())
+            // The cross-folder drag seat (user report
+            // 2026-12-24, the #20 / #30 caliber): the
+            // placeholder carries its target folder, the
+            // source section collapses and the target
+            // section opens the slots — empty folders and
+            // the unfiled section land too, and a spanning
+            // batch re-homes whole. The tree rows keep
+            // their filing drop beside it: the pointer
+            // over the tree is outside this wall's clip
+            // and left of its blocks, so the seat
+            // withdraws and a release there files through
+            // the tree alone.
+            let dragged: Vec<String> = if editable {
+                st.mat_press
+                    .as_ref()
+                    .filter(|seat| seat.armed())
+                    .map(|seat| seat.ids.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let section_id_list: Vec<(Option<String>, Vec<String>)> =
+                sections
+                    .iter()
+                    .map(|(fid, _, _, rows)| {
+                        (
+                            if fid.is_empty() {
+                                None
+                            } else {
+                                Some(fid.clone())
+                            },
+                            rows.iter().map(|m| s(m, "id")).collect(),
+                        )
+                    })
+                    .collect();
+            let drag_key = format!("materials-wall:{pid}");
+            let drag_frame = if !dragged.is_empty() {
+                pd_drag_wall_begin(
+                    ui,
+                    &drag_key,
+                    &dragged,
+                    &section_id_list,
+                    |folder| {
+                        section_id_list.iter().any(|(f, _)| f == folder)
                     },
-                    hdr,
-                ));
+                )
+            } else {
+                pd_drag_wall_idle(ui, &drag_key);
+                PdDragWallFrame::default()
+            };
+            let mut mat_cards: Vec<(String, Option<String>, egui::Rect)> =
+                Vec::new();
+            let mut mat_blocks: Vec<(Option<String>, egui::Rect)> = Vec::new();
+            let mut placeholder_rects: Vec<egui::Rect> = Vec::new();
+            for (fid, name, depth, rows) in &sections {
+                let folder = if fid.is_empty() {
+                    None
+                } else {
+                    Some(fid.clone())
+                };
+                let hdr = group_header(ui, name, None, *depth, |_| {});
+                let mut block = hdr;
                 if matches!(&scroll_target, Some(Some(want)) if want == fid) {
                     ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
                 }
-                if rows.is_empty() {
-                    ui.label(
-                        egui::RichText::new(tr("空文件夹"))
-                            .size(11.5)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
+                let slots = pd_drag_slots(
+                    rows,
+                    &dragged,
+                    drag_frame.shown.as_ref(),
+                    &folder,
+                );
+                if slots.is_empty() {
+                    // A truly empty section keeps its
+                    // label (its block still lands a drag);
+                    // a source section the seat emptied
+                    // collapses to its header alone.
+                    if rows.is_empty() {
+                        ui.label(
+                            egui::RichText::new(tr("空文件夹"))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                        block.max.y = block.max.y.max(ui.cursor().top());
+                    }
                     ui.add_space(8.0);
+                    mat_blocks.push((folder, block));
                     continue;
                 }
                 let (columns, width) = card_grid(wall_w);
                 let prev_spacing = ui.spacing().item_spacing;
                 ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
-                // The placeholder grid (drag-float batch):
-                // the dragged batch leaves its home folder
-                // section, a placeholder slot stands at the
-                // seat, the other cards shift aside. The
-                // tree rows keep their filing drop — the
-                // placeholder never leaves the home section,
-                // exactly the partitioned resolve's rule.
-                let group_ids: Vec<String> =
-                    rows.iter().map(|m| s(m, "id")).collect();
-                let rect_key = format!("materials-rects:{pid}:{fid}");
-                let active_key = format!("materials-order:{pid}");
-                let dragged: Vec<String> = st
-                    .mat_press
-                    .as_ref()
-                    .filter(|seat| seat.armed())
-                    .map(|seat| seat.ids.clone())
-                    .unwrap_or_default();
-                let slots = if dragged.is_empty() || !editable {
-                    None
-                } else {
-                    dragfloat_begin(
-                        ui,
-                        &rect_key,
-                        &active_key,
-                        &group_ids,
-                        &dragged,
-                        false,
-                    )
-                };
-                match slots {
-                    Some(slots) => {
-                        let by_id: std::collections::HashMap<&str, &Value> =
-                            group_ids
-                                .iter()
-                                .map(String::as_str)
-                                .zip(rows.iter())
-                                .collect();
-                        let card_h = card_height(width);
-                        let mut layout: Vec<(String, egui::Rect)> = Vec::new();
-                        for row in slots.chunks(columns.max(1)) {
-                            ui.horizontal_top(|ui| {
-                                for slot in row {
-                                    match slot {
-                                        Some(id) => {
-                                            if let Some(m) = by_id.get(id.as_str()) {
-                                                let pos = materials
-                                                    .iter()
-                                                    .position(|x| {
-                                                        s(x, "id") == s(m, "id")
-                                                    })
-                                                    .unwrap_or(0);
-                                                let this = &mut *self;
-                                                let st_ref = &mut *st;
-                                                let (rect, _) = dragfloat_slot(
-                                                    ui,
-                                                    egui::vec2(width, card_h),
-                                                    id,
-                                                    |ui| {
-                                                        this.pd_material_card(
-                                                            ui, st_ref, m,
-                                                            editable, pos, width,
-                                                            &mat_order,
-                                                        )
-                                                    },
-                                                );
-                                                layout.push((id.clone(), rect));
-                                            }
-                                        }
-                                        None => {
-                                            let rect =
-                                                dragfloat_placeholder_slot(
-                                                    ui,
-                                                    egui::vec2(width, card_h),
-                                                );
-                                            if let Some(first) = dragged.first() {
-                                                layout.push((
-                                                    first.clone(),
-                                                    rect,
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                        dragfloat_store_rects(ui, &rect_key, layout);
-                    }
-                    None => {
-                        for row in rows.chunks(columns.max(1)) {
-                            ui.horizontal_top(|ui| {
-                                for m in row {
+                let card_h = card_height(width);
+                for row in slots.chunks(columns.max(1)) {
+                    ui.horizontal_top(|ui| {
+                        for slot in row {
+                            match slot {
+                                Some(m) => {
+                                    let mid = s(m, "id");
                                     let pos = materials
                                         .iter()
-                                        .position(|x| s(x, "id") == s(m, "id"))
+                                        .position(|x| s(x, "id") == mid)
                                         .unwrap_or(0);
-                                    self.pd_material_card(
-                                        ui, st, m, editable, pos, width,
-                                        &mat_order,
-                                    );
+                                    let rect =
+                                        if drag_frame.shown.is_some() {
+                                            let this = &mut *self;
+                                            let st_ref = &mut *st;
+                                            let (rect, _) = dragfloat_slot(
+                                                ui,
+                                                egui::vec2(width, card_h),
+                                                &mid,
+                                                |ui| {
+                                                    this.pd_material_card(
+                                                        ui, st_ref, m,
+                                                        editable, pos,
+                                                        width, &mat_order,
+                                                    )
+                                                },
+                                            );
+                                            rect
+                                        } else {
+                                            self.pd_material_card(
+                                                ui, st, m, editable, pos,
+                                                width, &mat_order,
+                                            );
+                                            st.mat_rects
+                                                .get(&mid)
+                                                .copied()
+                                                .unwrap_or(egui::Rect::NOTHING)
+                                        };
+                                    mat_cards.push((
+                                        mid,
+                                        folder.clone(),
+                                        rect,
+                                    ));
+                                    block.max.y =
+                                        block.max.y.max(rect.bottom());
                                 }
-                            });
+                                None => {
+                                    let rect =
+                                        dragfloat_placeholder_slot(
+                                            ui,
+                                            egui::vec2(width, card_h),
+                                        );
+                                    placeholder_rects.push(rect);
+                                    block.max.y =
+                                        block.max.y.max(rect.bottom());
+                                }
+                            }
                         }
-                        // Leave the layout rects for the
-                        // frame a drag arms here.
-                        let rects: Vec<(String, egui::Rect)> = group_ids
-                            .iter()
-                            .filter_map(|id| {
-                                st.mat_rects.get(id).map(|r| (id.clone(), *r))
-                            })
-                            .collect();
-                        if rects.len() == group_ids.len() {
-                            dragfloat_store_rects(ui, &rect_key, rects);
-                        }
-                    }
+                    });
                 }
                 ui.spacing_mut().item_spacing = prev_spacing;
                 ui.add_space(8.0);
+                mat_blocks.push((folder, block));
             }
+            pd_drag_wall_geometry(
+                ui,
+                &drag_key,
+                mat_cards.clone(),
+                mat_blocks.clone(),
+                placeholder_rects,
+            );
             // The materials insertion-seam seat (S4
             // partitioned seat, edit face only): gap click
             // locates, hover previews, empty folders seat
@@ -3895,35 +4353,8 @@ impl App {
             // "product-materials:{product_id}:{folder_id}"
             // (bare suffix = 未分组; identity never depends
             // on a card, so paste into an empty folder
-            // files there). Card rects are this frame's
-            // mat_rects; block bottoms extend over them.
+            // files there).
             if editable {
-                let mut mat_cards: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
-                for (fid, _, _, rows) in &sections {
-                    for m in rows {
-                        if let Some(r) = st.mat_rects.get(&s(m, "id")) {
-                            mat_cards.push((
-                                s(m, "id"),
-                                if fid.is_empty() {
-                                    None
-                                } else {
-                                    Some(fid.clone())
-                                },
-                                *r,
-                            ));
-                        }
-                    }
-                }
-                for (folder, block) in mat_blocks.iter_mut() {
-                    for (_, f, r) in &mat_cards {
-                        if f == folder {
-                            block.max.y = block.max.y.max(r.bottom());
-                        }
-                    }
-                    if block.height() < 28.0 {
-                        block.max.y = block.min.y + 28.0;
-                    }
-                }
                 let fallback = if mat_blocks.is_empty() {
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(wall_w, 28.0),
@@ -3945,99 +4376,90 @@ impl App {
                     fallback,
                 };
                 if matches!(&st.mat_press, Some(p) if p.armed()) {
-                    // The material drag's wall resolve
-                    // (line B): the shared partitioned
-                    // resolve restricted to the batch's
-                    // home folder section, landed through
-                    // the unified reorder seat (own data,
-                    // the sort column rewrites; a section
-                    // end is a seat now, not only a
-                    // card's front).
                     if let Some(seat) = st.mat_press.clone() {
-                        // The home section reads off the
-                        // sections, not the rect map: while
-                        // the placeholder stands the dragged
-                        // cards leave the render (drag-float
-                        // batch).
-                        let home = sections.iter().find_map(
-                            |(fid, _, _, rows)| {
-                                rows.iter()
-                                    .any(|m| {
-                                        seat.ids.iter().any(|t| t == &s(m, "id"))
-                                    })
-                                    .then(|| {
-                                        if fid.is_empty() {
-                                            None
-                                        } else {
-                                            Some(fid.clone())
-                                        }
-                                    })
-                            },
+                        // The float is the card itself,
+                        // inside the wall clip only (the
+                        // tree's drop rows stay uncovered).
+                        self.pd_paint_material_float(
+                            ui, st, &materials, &seat,
                         );
-                        if let Some(home) = home {
-                            // The placeholder seat is the
-                            // drop; the float is the card
-                            // itself, inside the wall clip
-                            // only (the tree's drop rows stay
-                            // uncovered). No placeholder keeps
-                            // the shared partitioned seam,
-                            // ghost-free.
-                            self.pd_paint_material_float(
-                                ui, st, &materials, &seat,
-                            );
-                            let active_key =
-                                format!("materials-order:{pid}");
-                            let drop_before =
-                                match dragfloat_active_before_for(
-                                    ui,
-                                    &active_key,
-                                    &seat.ids,
-                                ) {
-                                    Some(before) => {
-                                        let inside = ui
-                                            .input(|i| {
-                                                i.pointer
-                                                    .interact_pos()
-                                                    .or_else(|| {
-                                                        i.pointer.hover_pos()
-                                                    })
-                                            })
-                                            .is_some_and(|pos| {
-                                                ui.clip_rect().contains(pos)
-                                            });
-                                        if inside
-                                            && ui.input(|i| {
-                                                i.pointer.any_released()
-                                            })
-                                        {
-                                            dragfloat_clear(ui, &active_key);
-                                            Some(before)
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    None => partitioned_drag_resolve(
-                                        ui,
-                                        &seat,
-                                        &mat_cards,
-                                        &mat_blocks,
-                                        &[],
-                                        &home,
-                                        false,
+                        // The landing reads (folder,
+                        // before): re-file the batch
+                        // through the tree rows' PATCH
+                        // channel, then seat in the flat
+                        // sort order (its semantics
+                        // unchanged — in front of a
+                        // target-section card, or at the
+                        // list end for a section append,
+                        // which is last within that
+                        // section once the folder is
+                        // written). The folder write
+                        // stands even when the flat order
+                        // does not move.
+                        if let Some((folder, before)) =
+                            drag_frame.drop.clone()
+                        {
+                            let current: Vec<String> = materials
+                                .iter()
+                                .map(|m| s(m, "id"))
+                                .collect();
+                            let target =
+                                folder.clone().unwrap_or_default();
+                            let mut patched = false;
+                            let mut failure: Option<String> = None;
+                            for mid in &seat.ids {
+                                let cur = materials
+                                    .iter()
+                                    .find(|m| s(m, "id") == *mid)
+                                    .map(|m| s(m, "folder_id"))
+                                    .unwrap_or_default();
+                                if cur == target {
+                                    continue;
+                                }
+                                match self.call_work(
+                                    "PATCH",
+                                    &format!(
+                                        "/v1/products/{pid}/materials/{mid}"
                                     ),
-                                };
-                            if let Some(before) = drop_before {
-                                let current: Vec<String> =
-                                    materials.iter().map(|m| s(m, "id")).collect();
-                                if self.reorder(
+                                    Some(json!({ "folder_id": target })),
+                                ) {
+                                    Ok(_) => patched = true,
+                                    Err(e) => {
+                                        failure = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(e) = failure {
+                                if patched {
+                                    self.pd_reload_detail(st);
+                                }
+                                self.msg =
+                                    format!("移动材料失败：{e}");
+                            } else {
+                                let reseat = reorder_next(
+                                    &current,
+                                    &seat.ids,
+                                    before.as_deref(),
+                                )
+                                .is_some();
+                                let ok = self.reorder(
                                     &format!("product-materials:{pid}"),
                                     &current,
                                     &seat.ids,
                                     before.as_deref(),
-                                ) {
+                                );
+                                if patched || ok {
                                     self.pd_reload_detail(st);
-                                    self.msg =
-                                        format!("已移动 {} 个材料", seat.ids.len());
+                                }
+                                if reseat && !ok {
+                                    // The reorder's own
+                                    // failure message stands.
+                                } else if patched || ok {
+                                    self.msg = format!(
+                                        "已移动 {} 个材料",
+                                        seat.ids.len()
+                                    );
                                 }
                             }
                         }
@@ -5079,26 +5501,18 @@ impl App {
         // The drag's initiation (line B): the shared
         // long-press seat replaces the movement-armed
         // drag_started -- 0.25s site-wide. The batch is
-        // the effective selection inside the pressed
-        // card's folder section; the tree rows file it,
-        // the wall reseats it (pd_detail's resolve).
+        // the effective selection across the whole wall
+        // (2026-12-24): a selection spanning folders
+        // travels whole; the tree rows file it, the wall
+        // lands it at its (folder, before) seat
+        // (pd_detail's resolve).
         if matches!(&st.mat_press, Some(seat) if seat.carries(&mid)) {
             paint_armed_wash(ui, resp.response.rect);
         }
         if editable && st.mat_press.is_none() {
             if let Some((origin, now)) = press_hit(ui, resp.response.rect) {
-                let folder = s(m, "folder_id");
-                let group_order: Vec<String> = st.detail["materials"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter(|x| s(x, "folder_id") == folder)
-                            .map(|x| s(x, "id"))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let effective = effective_selection(&st.mat_selected, &st.mat_multi);
-                let ids = dragged_set(&effective, &group_order, &mid);
+                let ids = dragged_set(&effective, order, &mid);
                 st.mat_press = Some(CardDragSeat::new(
                     ids,
                     title.clone(),
@@ -6596,5 +7010,178 @@ impl App {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod pd_drag_wall_tests {
+    use super::*;
+
+    fn groups() -> Vec<(Option<String>, Vec<String>)> {
+        vec![
+            (None, vec!["a".into(), "b".into()]),
+            (Some("f1".into()), vec!["c".into(), "d".into()]),
+            (Some("f2".into()), Vec::new()),
+        ]
+    }
+
+    fn state() -> PdDragWallState {
+        let card = |x: f32, y: f32| {
+            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(100.0, 80.0))
+        };
+        PdDragWallState {
+            dragged: vec!["a".into()],
+            placeholder: PdDragPlaceholder::Shown(None, Some("b".into())),
+            anchor: Some(egui::pos2(50.0, 50.0)),
+            cards: vec![
+                ("b".into(), None, card(120.0, 20.0)),
+                ("c".into(), Some("f1".into()), card(0.0, 140.0)),
+                ("d".into(), Some("f1".into()), card(120.0, 140.0)),
+            ],
+            blocks: vec![
+                (
+                    None,
+                    egui::Rect::from_min_max(
+                        egui::pos2(0.0, 0.0),
+                        egui::pos2(220.0, 120.0),
+                    ),
+                ),
+                (
+                    Some("f1".into()),
+                    egui::Rect::from_min_max(
+                        egui::pos2(0.0, 120.0),
+                        egui::pos2(220.0, 240.0),
+                    ),
+                ),
+                (
+                    Some("f2".into()),
+                    egui::Rect::from_min_max(
+                        egui::pos2(0.0, 240.0),
+                        egui::pos2(220.0, 280.0),
+                    ),
+                ),
+            ],
+            placeholders: vec![card(0.0, 20.0)],
+        }
+    }
+
+    #[test]
+    fn candidate_crosses_groups_and_lands_empty_group() {
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(0.0, 0.0),
+            egui::pos2(400.0, 400.0),
+        );
+        let allowed = |_: &Option<String>| true;
+        // Right half of c seats in front of d, in f1.
+        assert_eq!(
+            pd_drag_candidate(
+                &state(),
+                &groups(),
+                &["a".into()],
+                &allowed,
+                egui::pos2(90.0, 180.0),
+                clip,
+            ),
+            Some((Some("f1".into()), Some("d".into())))
+        );
+        // The empty f2 block appends.
+        assert_eq!(
+            pd_drag_candidate(
+                &state(),
+                &groups(),
+                &["a".into()],
+                &allowed,
+                egui::pos2(50.0, 260.0),
+                clip,
+            ),
+            Some((Some("f2".into()), None))
+        );
+        // The placeholder keep zone holds the shown seat.
+        assert_eq!(
+            pd_drag_candidate(
+                &state(),
+                &groups(),
+                &["a".into()],
+                &allowed,
+                egui::pos2(50.0, 60.0),
+                clip,
+            ),
+            Some((None, Some("b".into())))
+        );
+        // Left of the wall (the tree) is no landing.
+        assert_eq!(
+            pd_drag_candidate(
+                &state(),
+                &groups(),
+                &["a".into()],
+                &allowed,
+                egui::pos2(-60.0, 180.0),
+                clip,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn candidate_refuses_a_folder_the_batch_may_not_write() {
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(0.0, 0.0),
+            egui::pos2(400.0, 400.0),
+        );
+        // A read-only batch standing in the unfiled group
+        // lands nowhere else.
+        let allowed = |folder: &Option<String>| folder.is_none();
+        assert_eq!(
+            pd_drag_candidate(
+                &state(),
+                &groups(),
+                &["a".into()],
+                &allowed,
+                egui::pos2(90.0, 180.0),
+                clip,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn seat_crosses_groups_past_the_dead_zone() {
+        let shown = PdDragPlaceholder::Shown(None, Some("b".into()));
+        let anchor = Some(egui::pos2(50.0, 50.0));
+        let (next, _) = pd_drag_next_placeholder(
+            &shown,
+            anchor,
+            Some((Some("f1".into()), Some("d".into()))),
+            egui::pos2(54.0, 50.0),
+        );
+        assert_eq!(next, shown);
+        let (next, _) = pd_drag_next_placeholder(
+            &shown,
+            anchor,
+            Some((Some("f1".into()), Some("d".into()))),
+            egui::pos2(70.0, 50.0),
+        );
+        assert_eq!(
+            next,
+            PdDragPlaceholder::Shown(Some("f1".into()), Some("d".into()))
+        );
+    }
+
+    #[test]
+    fn normalize_before_reads_behind_the_batch() {
+        let group: Vec<String> =
+            vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        assert_eq!(
+            pd_drag_normalize_before(
+                &group,
+                &["b".into(), "c".into()],
+                Some("b".into()),
+            ),
+            Some("d".into())
+        );
+        assert_eq!(
+            pd_drag_normalize_before(&group, &["a".into()], Some("x".into())),
+            None
+        );
     }
 }
