@@ -654,20 +654,15 @@ pub struct LanguageLatestResolution {
 /// consumed or trashed versions. Different languages may land on
 /// different versions of the same module.
 ///
-/// The in-use pin (line YC, ruling 2026-12-07 12:37) stands in
-/// front of the walk: while a pin stands, the pinned version IS
-/// the module's in-use version in every language, so this
-/// resolution returns it unconditionally. The reported language
-/// is the first candidate the pinned version carries; when it
-/// carries none of the candidates, its own first language (the
-/// `list_languages` order) is reported with `fell_back` set —
-/// the presentation lands on the pinned version and the
-/// mismatch surfaces as the standing missing-translation mark,
-/// exactly as a fixed entry whose version lacks the requested
-/// language presents (ruling 2026-12-06 00:18: one mark for both
-/// fallback kinds). A pinned version carrying no language group
-/// at all has nothing to present in any language and falls
-/// through to the derived walk below.
+/// The module's in-use pin does NOT stand in front of this
+/// walk (user ruling 2026-12-24: 点击保持最新就是保持最新，
+/// 再点一下就是钉版最新 — the entry toggle is two-way).
+/// An index entry that follows latest presents the newest
+/// formal per language even while the module's in-use pin
+/// names an older version; the pin governs module surfaces
+/// (`latest_active_formal_version`), never an entry that
+/// explicitly follows latest. Toggling the entry again locks
+/// it onto the version this resolution presents.
 pub fn latest_active_formal_version_for_language(
     conn: &Connection,
     module_id: &str,
@@ -691,25 +686,6 @@ pub fn latest_active_formal_version_for_language(
     let versions = active_formal_versions(conn, module_id)?;
     if versions.is_empty() {
         return Ok(None);
-    }
-    if let Some(pinned) = pinned_in_use_version(conn, module_id, &versions)? {
-        for candidate in &candidates {
-            if version_carries_language(conn, &pinned.id, candidate)? {
-                return Ok(Some(LanguageLatestResolution {
-                    version: pinned,
-                    language: candidate.clone(),
-                    fell_back: *candidate != requested,
-                }));
-            }
-        }
-        let own = list_languages(conn, &pinned.id)?;
-        if let Some(first) = own.first() {
-            return Ok(Some(LanguageLatestResolution {
-                version: pinned,
-                language: first.language.clone(),
-                fell_back: true,
-            }));
-        }
     }
     for candidate in &candidates {
         let mut carriers: Vec<ModuleVersion> = Vec::new();

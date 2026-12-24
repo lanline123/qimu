@@ -3439,7 +3439,7 @@
     }
 
     #[test]
-    fn in_use_pin_wins_in_every_language_with_fallback_reporting() {
+    fn follow_latest_overrides_in_use_pin_per_language() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
@@ -3458,26 +3458,21 @@
         assert_eq!(zh.version.id, "zh200");
         assert!(!zh.fell_back);
 
-        // Pinned at the English 1.0.0: a Chinese read lands
-        // on the pinned version too, reported in the
-        // language the pinned version actually carries,
-        // with the fallback flag set.
+        // Pinned at the English 1.0.0: follow-latest still
+        // presents the newest formal per language (user
+        // ruling 2026-12-24: 点击保持最新就是保持最新);
+        // the pin governs module surfaces only.
         set_module_in_use_pin(&mut conn, "m", "en100").unwrap();
         let zh = latest_active_formal_version_for_language(&conn, "m", "zh", &base).unwrap().unwrap();
-        assert_eq!(zh.version.id, "en100");
-        assert_eq!(zh.language, "en");
-        assert!(zh.fell_back);
+        assert_eq!(zh.version.id, "zh200");
+        assert_eq!(zh.language, "zh");
+        assert!(!zh.fell_back);
         let en = latest_active_formal_version_for_language(&conn, "m", "en", &base).unwrap().unwrap();
         assert_eq!(en.version.id, "en100");
         assert_eq!(en.language, "en");
         assert!(!en.fell_back);
-
-        // Re-pinned at the Chinese 2.0.0: the mirror image.
-        set_module_in_use_pin(&mut conn, "m", "zh200").unwrap();
-        let en = latest_active_formal_version_for_language(&conn, "m", "en", &base).unwrap().unwrap();
-        assert_eq!(en.version.id, "zh200");
-        assert_eq!(en.language, "zh");
-        assert!(en.fell_back);
+        // The language-free in-use read still honors the pin.
+        assert_eq!(latest_active_formal_version(&conn, "m").unwrap().unwrap().id, "en100");
     }
 
     #[test]
