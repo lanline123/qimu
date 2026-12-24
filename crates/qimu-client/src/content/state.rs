@@ -217,21 +217,24 @@ pub(crate) struct ModuleCardDrag {
 
 /// The placeholder seat a #30 drag currently shows in
 /// its home group (drag-float batch 2026-12-21).
-/// `Unset` stands between the press and the arm (and
-/// for a batch whose cards span folders, which never
-/// placeholders — cross-folder filing stays the
-/// sidebar tree's seat); `Shown(before)` inserts the
-/// placeholder slots in front of `before` (None = the
-/// group's end) and removes the dragged cards from
-/// the display order; `Withdrawn` is the pointer
-/// standing outside the home landing (another group,
-/// the sidebar, off the wall) — the dragged cards
-/// stand back in place with their armed wash and no
+/// `Unset` stands between the press and the arm;
+/// `Shown(folder, before)` inserts the placeholder
+/// slots in `folder`'s group (None = the folder-less
+/// root) in front of `before` (None = the group's
+/// end) and removes the dragged cards from every
+/// group's display order — the #20 wall's cross-group
+/// seat (user ruling 2026-12-21, carried to #30
+/// 2026-12-24: the wall landing crosses folders, the
+/// source group collapses and the target group opens
+/// the slots); `Withdrawn` is the pointer standing
+/// outside every landing (the sidebar, off the wall,
+/// the dangling bucket) — the dragged cards stand
+/// back in place with their armed wash and no
 /// placeholder shows.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ModuleDragPlaceholder {
     Unset,
-    Shown(Option<String>),
+    Shown(Option<String>, Option<String>),
     Withdrawn,
 }
 
@@ -239,9 +242,9 @@ pub(crate) enum ModuleDragPlaceholder {
 /// ModuleCardDrag (see `module_drag_float`): the
 /// pressed card's face for the translucent float, the
 /// batch's home folder when every dragged card shares
-/// one (None = the batch spans folders, so no
-/// placeholder and no wall landing, exactly the
-/// standing same-group rule), the placeholder seat
+/// one (None = the batch spans folders; it still
+/// lands on the wall, rehoming every stray), the
+/// placeholder seat
 /// the wall currently shows, the pointer position
 /// that seat was established at (the anti-oscillation
 /// hysteresis anchor — see wall.rs's resolve), and
