@@ -2245,3 +2245,6 @@
 	下方版本	Version below
 	插入位置已变化	The insertion point has changed
 	自定义版本号	Custom version number
+	合并语言后的顺序	Order after merging the languages
+	预览失败，暂时不能合并	Preview failed; merging is unavailable for now
+	来源正式版的语言并入目标在用版本，该卡不再单独保留；其余版本按时间线重排。	The source release's languages join the target's in-use version and that card does not remain on its own; the other versions re-seat by timeline.

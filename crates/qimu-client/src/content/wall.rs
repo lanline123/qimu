@@ -518,8 +518,8 @@ impl App {
     /// stand the review — arming writes nothing.
     fn arm_module_merge_review(&mut self, source: &str, target: &str, target_name: &str) {
         let body = json!({ "source_module_id": source, "target_module_id": target });
-        let (probe, preview) = match self.call_work("POST", "/v1/modules/simple-bind-check", Some(body)) {
-            Ok(v) => (v["probe"].clone(), v["preview"].clone()),
+        let (probe, preview, simple_preview) = match self.call_work("POST", "/v1/modules/simple-bind-check", Some(body)) {
+            Ok(v) => (v["probe"].clone(), v["preview"].clone(), v["simple_preview"].clone()),
             Err(e) => {
                 self.msg = format!("模块合并探针失败：{e}");
                 return;
@@ -561,6 +561,7 @@ impl App {
             target_name.to_string(),
             reason,
             preview,
+            simple_preview,
         ));
     }
 
@@ -574,7 +575,8 @@ impl App {
     /// renumbers), and references keep their lock.
     /// Cancel and dismissal write nothing.
     fn show_merge_review(&mut self, ui: &mut egui::Ui) {
-        let Some((source, target, from, to, reason, preview)) = self.content.merge_review.clone()
+        let Some((source, target, from, to, reason, preview, simple_preview)) =
+            self.content.merge_review.clone()
         else {
             return;
         };
@@ -590,15 +592,12 @@ impl App {
                 ui.label(tr("每个模块取一个代表版本，共享原页面；两个来源模块都保留。"));
                 ui.separator();
                 ui.label(tr("合并将移除来源模块。正式版按最后改号时间从新到旧排列，草稿按创建时间插入，固定引用保留。"));
-                if let Some(block) = &reason {
-                    ui.label(format!("不能合并语言：{block}"));
-                } else if ui.button(tr("合并语言到目标在用版本并迁入来源")).clicked() {
-                    action = 2;
-                }
-                if let Some(rows) = preview.as_array() {
-                    ui.separator();
-                    ui.label(tr("迁入全部版本后的顺序"));
-                    egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                // Each choice carries its OWN preview: the
+                // language merge consumes the source formal
+                // into the anchor, so its resulting order
+                // differs from moving every version in.
+                let preview_rows = |ui: &mut egui::Ui, rows: &Vec<Value>| {
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                         for (i, row) in rows.iter().enumerate() {
                             let side = if row["incoming"] == true { tr("来源") } else { tr("目标") };
                             let old = row["old"].as_str().unwrap_or(tr("草稿"));
@@ -608,8 +607,29 @@ impl App {
                             else { ui.strong(format!("{label}  →  {new}")); }
                         }
                     });
+                };
+                if let Some(block) = &reason {
+                    ui.label(format!("不能合并语言：{block}"));
+                } else {
+                    ui.label(tr("来源正式版的语言并入目标在用版本，该卡不再单独保留；其余版本按时间线重排。"));
+                    if let Some(rows) = simple_preview.as_array() {
+                        ui.label(tr("合并语言后的顺序"));
+                        preview_rows(ui, rows);
+                    } else {
+                        ui.label(tr("预览失败，暂时不能合并"));
+                    }
+                    if ui.add_enabled(simple_preview.is_array(), egui::Button::new(tr("合并语言到目标在用版本并迁入来源"))).clicked() {
+                        action = 2;
+                    }
                 }
-                if ui.button(tr("迁入全部版本（保留正式版）")).clicked() {
+                ui.separator();
+                if let Some(rows) = preview.as_array() {
+                    ui.label(tr("迁入全部版本后的顺序"));
+                    preview_rows(ui, rows);
+                } else {
+                    ui.label(tr("预览失败，暂时不能合并"));
+                }
+                if ui.add_enabled(preview.is_array(), egui::Button::new(tr("迁入全部版本（保留正式版）"))).clicked() {
                     action = 3;
                 }
                 if ui.button(tr("取消")).clicked() {
@@ -632,7 +652,11 @@ impl App {
             2 => match self.call_work(
                 "POST",
                 "/v1/modules/merge-simple-bind",
-                Some(json!({ "source_module_id": source, "target_module_id": target })),
+                Some(json!({
+                    "source_module_id": source,
+                    "target_module_id": target,
+                    "preview": simple_preview,
+                })),
             ) {
                 Ok(_) => {
                     self.after_module_absorbed(&source);

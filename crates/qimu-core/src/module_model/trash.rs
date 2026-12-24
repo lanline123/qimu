@@ -229,15 +229,23 @@ fn restore_version_in_tx(conn: &Connection, version_id: &str) -> rusqlite::Resul
     let original_number = version.number.clone();
     let mut renumbered = false;
     if version.kind == VersionKind::Formal {
-        let number = original_number.clone().unwrap_or_default();
-        let taken: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM module_versions v
-             WHERE v.module_id=?1 AND v.kind='formal' AND v.number=?2 AND v.id<>?3
-               AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
-               AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=v.id))",
-            params![version.module_id, number, version_id],
-            |r| r.get(0),
-        )?;
+        // Occupancy is semantic (parse_lenient caliber): a
+        // binned "1.0" and an active "1.0.0" are the same
+        // number, so the restore renumbers instead of
+        // landing a semantic duplicate. Text equality only
+        // stands for labels neither side can parse.
+        let wanted = original_number.as_deref().and_then(SemVer::parse_lenient);
+        let taken = active_formal_versions(conn, &version.module_id)?
+            .iter()
+            .any(|v| {
+                v.id != version_id
+                    && match wanted {
+                        Some(w) => {
+                            v.number.as_deref().and_then(SemVer::parse_lenient) == Some(w)
+                        }
+                        None => v.number == original_number,
+                    }
+            });
         if taken {
             let new_number = next_module_number(conn, &version.module_id, Increment::Patch)?;
             conn.execute(

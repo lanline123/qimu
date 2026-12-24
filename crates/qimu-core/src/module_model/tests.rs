@@ -3185,7 +3185,15 @@
         assert_eq!(outcome.original_number.as_deref(), Some("1.0.0"));
         // Fresh number: greatest active formal (2.0.0) + smallest bump.
         assert_eq!(outcome.version.number.as_deref(), Some("2.0.1"));
-        assert_eq!(latest_active_formal_version(&conn,"m").unwrap().unwrap().id,"f-old");
+        assert_eq!(latest_active_formal_version(&conn,"m").unwrap().unwrap().id,"f-old");        // Semantic collision: binned legacy "1.0" vs active
+        // "1.0.0" is the same number — restore renumbers.
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m2','M2','',1)", []).unwrap();
+        insert_formal_version(&conn,"m2","f-bin","1.0", 1, 0);
+        delete_version(&mut conn,"f-bin").unwrap();
+        insert_formal_version(&conn,"m2","f-act","1.0.0", 2, 1);
+        let outcome = restore_version(&mut conn,"f-bin").unwrap();
+        assert!(outcome.renumbered);
+        assert_eq!(outcome.version.number.as_deref(), Some("1.0.1"));
     }
 
     #[test]

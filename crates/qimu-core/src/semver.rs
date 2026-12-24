@@ -78,12 +78,23 @@ impl SemVer {
         Some(SemVer::new(parts[0], parts[1], parts[2]))
     }
 
+    /// Checked increment: None when the bumped component
+    /// would overflow u64. Number generation must use this
+    /// and refuse the whole operation — a manual number at
+    /// the u64 extreme must never wrap or panic the next
+    /// formalize / tag.
+    pub fn checked_bumped(self, inc: Increment) -> Option<Self> {
+        Some(match inc {
+            Increment::Major => SemVer::new(self.major.checked_add(1)?, 0, 0),
+            Increment::Minor => SemVer::new(self.major, self.minor.checked_add(1)?, 0),
+            Increment::Patch => SemVer::new(self.major, self.minor, self.patch.checked_add(1)?),
+        })
+    }
+
     pub fn bumped(self, inc: Increment) -> Self {
-        match inc {
-            Increment::Major => SemVer::new(self.major + 1, 0, 0),
-            Increment::Minor => SemVer::new(self.major, self.minor + 1, 0),
-            Increment::Patch => SemVer::new(self.major, self.minor, self.patch + 1),
-        }
+        // Saturating fallback for read-side callers that
+        // cannot fail; generation paths use checked_bumped.
+        self.checked_bumped(inc).unwrap_or(self)
     }
 }
 
@@ -122,5 +133,10 @@ mod tests {
         assert_eq!(v.bumped(Increment::Major), SemVer::new(3, 0, 0));
         assert_eq!(v.bumped(Increment::Minor), SemVer::new(2, 4, 0));
         assert_eq!(v.bumped(Increment::Patch), SemVer::new(2, 3, 2));
+        let max = SemVer::new(u64::MAX, u64::MAX, u64::MAX);
+        assert_eq!(max.checked_bumped(Increment::Major), None);
+        assert_eq!(max.checked_bumped(Increment::Minor), None);
+        assert_eq!(max.checked_bumped(Increment::Patch), None);
+        assert_eq!(max.bumped(Increment::Patch), max);
     }
 }

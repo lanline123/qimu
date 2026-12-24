@@ -343,7 +343,12 @@ pub(crate) async fn get_module_v2(
         let presented = vis.canon_modules.get(&id).cloned().unwrap_or_default();
         versions.retain(|v| presented.contains(&v.id));
     }
-    Ok(Json(json!({ "module": module, "versions": versions })))
+    let number_undo_available = st.store.lock().unwrap()
+        .module_number_undo_available(&id).unwrap_or(false);
+    Ok(Json(json!({
+        "module": module, "versions": versions,
+        "number_undo_available": number_undo_available,
+    })))
 }
 
 pub(crate) async fn update_module_v2(
@@ -3163,8 +3168,23 @@ pub(crate) async fn preview_module_merge(
     module_for_access(&st, &user, target, "publish")?;
     let store = st.store.lock().unwrap();
     let probe = store.simple_bind_check(source, target).map_err(bad)?;
-    let preview = store.module_merge_preview(source, target).map_err(bad)?;
-    Ok(Json(json!({"probe": probe, "preview": preview})))
+    // A preview failure never blocks the probe itself.
+    let (preview, preview_error) = match store.module_merge_preview(source, target) {
+        Ok(v) => (v, Value::Null),
+        Err(e) => (Value::Null, json!(e)),
+    };
+    let (simple_preview, simple_preview_error) = if probe.eligible {
+        match store.module_simple_bind_preview(source, target) {
+            Ok(v) => (v, Value::Null),
+            Err(e) => (Value::Null, json!(e)),
+        }
+    } else {
+        (Value::Null, Value::Null)
+    };
+    Ok(Json(json!({
+        "probe": probe, "preview": preview, "preview_error": preview_error,
+        "simple_preview": simple_preview, "simple_preview_error": simple_preview_error,
+    })))
 }
 
 pub(crate) async fn simple_bind_modules(
@@ -3173,6 +3193,15 @@ pub(crate) async fn simple_bind_modules(
     let user = auth(&st, &headers)?;
     module_for_access(&st, &user, &req.source_module_id, "publish")?;
     module_for_access(&st, &user, &req.target_module_id, "publish")?;
+    {
+        // Stale-preview interception, mirroring the plain merge.
+        let store = st.store.lock().unwrap();
+        if let Some(expected) = &req.preview {
+            if store.module_simple_bind_preview(&req.source_module_id, &req.target_module_id).map_err(bad)? != *expected {
+                return Err(bad("版本列表已变化，请重新确认合并"));
+            }
+        }
+    }
     let outcome = st.store.lock().unwrap().merge_module_simple_bind(
         &qimu_core::module_model::ModuleMergeRequest {
             source_module_id: req.source_module_id, target_module_id: req.target_module_id,

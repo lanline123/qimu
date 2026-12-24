@@ -49,10 +49,26 @@ pub(crate) fn next_module_number(conn: &Connection, module_id: &str, increment: 
     let rows = stmt.query_map(params![module_id], |r| r.get::<_, String>(0))?;
     let mut highest: Option<SemVer> = None;
     for row in rows {
-        let parsed = SemVer::parse(&row?).map_err(|_| rusqlite::Error::InvalidParameterName("stored formal version number is invalid".into()))?;
-        highest = Some(highest.map_or(parsed, |current| current.max(parsed)));
+        // Semantic caliber: a legacy "1.0" counts as 1.0.0;
+        // an unparseable label stands outside generation
+        // instead of blocking every formalize.
+        if let Some(parsed) = SemVer::parse_lenient(&row?) {
+            highest = Some(highest.map_or(parsed, |current| current.max(parsed)));
+        }
     }
-    Ok(match highest { Some(current) => current.bumped(increment).to_string(), None => SemVer::new(1, 0, 0).to_string() })
+    match highest {
+        Some(current) => {
+            let next = current.checked_bumped(increment).filter(|v| {
+                v.major <= numbering::MAX_NUMBER_COMPONENT
+                    && v.minor <= numbering::MAX_NUMBER_COMPONENT
+                    && v.patch <= numbering::MAX_NUMBER_COMPONENT
+            });
+            next.map(|v| v.to_string()).ok_or_else(|| {
+                rusqlite::Error::InvalidParameterName("版本号超出范围".into())
+            })
+        }
+        None => Ok(SemVer::new(1, 0, 0).to_string()),
+    }
 }
 
 /// Formalize a draft. The system assigns the number; callers choose only the increment.
@@ -151,14 +167,16 @@ pub fn formalize_version_with_number(
         }
     }
     .to_string();
-    let clash: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM module_versions
-         WHERE module_id=?1 AND kind='formal' AND number=?2 AND id<>?3
-         AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)
-         AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=module_versions.id))",
-        params![current.module_id, number, version_id],
-        |r| r.get(0),
-    )?;
+    // Occupancy is semantic: an active legacy "1.0" holds
+    // the 1.0.0 slot exactly as "1.0.0" does.
+    let wanted = SemVer::parse_lenient(&number);
+    let clash = active_formal_versions(conn, &current.module_id)?
+        .iter()
+        .any(|v| {
+            v.id != version_id
+                && v.number.as_deref().and_then(SemVer::parse_lenient) == wanted
+                && wanted.is_some()
+        });
     if clash {
         return Err(rusqlite::Error::InvalidParameterName(
             "module already has an active formal version with this number".into(),

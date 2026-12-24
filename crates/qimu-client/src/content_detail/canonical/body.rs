@@ -1680,7 +1680,11 @@ impl App {
                         if !is_draft {
                             version_nodes.push(CardMenuNode::item(511, tr("修订版本号")));
                         }
-                        version_nodes.push(CardMenuNode::item(512, tr("撤销上次版本号修订")));
+                        version_nodes.push(CardMenuNode::item_enabled(
+                            512,
+                            tr("撤销上次版本号修订"),
+                            cu.number_undo_available,
+                        ));
                     }
                     version_nodes.push(CardMenuNode::item(507, tr("重命名")));
                     // Republish (ruling 2026-12-21, 我方

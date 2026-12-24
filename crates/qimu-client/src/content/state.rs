@@ -98,8 +98,15 @@ pub(crate) struct ContentState {
     /// name, simple-bind block reason when ineligible).
     /// Arming writes nothing; cancelling is side-effect
     /// free; only a choice runs a merge route.
-    pub(crate) merge_review:
-        Option<(String, String, String, String, Option<String>, serde_json::Value)>,
+    pub(crate) merge_review: Option<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        serde_json::Value,
+        serde_json::Value,
+    )>,
     /// The module card drag currently running on the wall
     /// (line UF, press record restored by line WK): homegrown
     /// drag state in the version drag's posture (a payload

@@ -51,15 +51,16 @@ pub(super) fn rebind_references(
     target: &str,
     mapping: &ReferenceMap,
 ) -> rusqlite::Result<usize> {
-    // Binned indexes are skipped whole (user ruling
-    // 2026-12-21): a deleted index takes no system
-    // commits or pin rewrites; its stored references
-    // resolve through the standing chain at read time.
+    // Binned indexes rebind too when their module
+    // dissolves: the source module row is about to cease
+    // existing, so leaving a binned index's latest entry
+    // anchored to it would restore a dangling reference
+    // (and a dual-latest pair the dedup never saw). The
+    // bin still takes no other system writes.
     let mut stmt = tx.prepare(
         "SELECT DISTINCT b.index_id,b.name,b.head_commit_id
          FROM module_index_branches b JOIN module_index_entries e ON e.commit_id=b.head_commit_id
-         WHERE NOT EXISTS (SELECT 1 FROM module_index_trash t WHERE t.index_id=b.index_id)
-           AND (e.module_id=?1
+         WHERE (e.module_id=?1
             OR e.version_id IN (SELECT id FROM module_versions WHERE module_id=?1))
          ORDER BY b.index_id,b.name",
     )?;
@@ -159,8 +160,6 @@ pub(super) fn rebind_references(
         }
         tx.execute(
             "UPDATE module_index_pins SET module_id=?2,version_id=?3 WHERE version_id=?1
-             AND NOT EXISTS(SELECT 1 FROM module_index_trash t
-                WHERE t.index_id=module_index_pins.index_id)
              AND NOT EXISTS(SELECT 1 FROM module_index_publish_policy pol
                 WHERE pol.index_id=module_index_pins.index_id AND pol.strategy='frozen')",
             params![from, target, to],
@@ -171,6 +170,22 @@ pub(super) fn rebind_references(
                 params![from, to],
             )?;
         }
+        // The product fallback row names the module whose
+        // latest stands in for a trashed version: it must
+        // follow the version (and the module) across the
+        // dissolution or it resolves against a dead module.
+        if table_exists(tx, "product_version_fallback")? {
+            tx.execute(
+                "UPDATE product_version_fallback SET module_id=?2,version_id=?3 WHERE version_id=?1",
+                params![from, target, to],
+            )?;
+        }
+    }
+    if table_exists(tx, "product_version_fallback")? {
+        tx.execute(
+            "UPDATE product_version_fallback SET module_id=?2 WHERE module_id=?1",
+            params![source, target],
+        )?;
     }
     Ok(changed)
 }
@@ -246,8 +261,84 @@ pub(super) fn move_module_versions(
 ) -> rusqlite::Result<Vec<String>> {
     let mut stmt = tx.prepare("SELECT id FROM module_versions WHERE module_id=?1 ORDER BY position,created_ms,id")?;
     let ids = stmt.query_map([source], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    // Capture the standing state before renumbering: the
+    // target's effective latest (for the update-effect
+    // ledger) and both in-use pins.
+    let latest_before = latest_active_formal_version(tx, target)?.map(|v| v.id);
+    let pin_of = |module: &str| -> rusqlite::Result<Option<String>> {
+        Ok(tx
+            .query_row(
+                "SELECT pinned_in_use_version_id FROM modules WHERE id=?1",
+                [module],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    };
+    let target_pin = pin_of(target)?;
+    let source_pin = pin_of(source)?;
     numbering::merge_order(tx, target, source)?;
     tx.execute("UPDATE module_versions SET module_id=?2 WHERE module_id=?1", params![source, target])?;
+    // Inactive cards (trashed / consumed) keep their old
+    // seats, which now collide with the merged active
+    // wall's 0..n. Reseat only the colliding ones past
+    // every standing seat; the rest keep their place.
+    let active_len = list_versions(tx, target)?.len() as i64;
+    let mut stmt = tx.prepare(
+        "SELECT v.id,v.position FROM module_versions v WHERE v.module_id=?1
+           AND (EXISTS(SELECT 1 FROM module_version_trash t WHERE t.version_id=v.id)
+             OR EXISTS(SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id))
+         ORDER BY v.position,v.created_ms,v.id",
+    )?;
+    let inactive = stmt
+        .query_map([target], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut next_seat = inactive
+        .iter()
+        .map(|(_, pos)| pos + 1)
+        .max()
+        .unwrap_or(active_len)
+        .max(active_len);
+    for (id, pos) in inactive {
+        if pos < active_len {
+            tx.execute(
+                "UPDATE module_versions SET position=?2 WHERE id=?1",
+                params![id, next_seat],
+            )?;
+            next_seat += 1;
+        }
+    }
+    // The source's in-use pin migrates when the target
+    // stands unpinned — the pinned version's identity is
+    // unchanged by the move (a consumed pin resolves to
+    // its survivor, e.g. the simple-bind anchor). A pinned
+    // target keeps its own pin.
+    if target_pin.is_none() {
+        if let Some(pinned) = source_pin {
+            let resolved = resolve_version_id(tx, &pinned)?;
+            if active_formal_versions(tx, target)?.iter().any(|v| v.id == resolved) {
+                tx.execute(
+                    "UPDATE modules SET pinned_in_use_version_id=?2 WHERE id=?1",
+                    params![target, resolved],
+                )?;
+            }
+        }
+    }
+    refresh_in_use_pin_tx(tx, target)?;
+    // If the merged timeline flipped the effective latest
+    // identity, follow-latest showrooms / products were
+    // auto-updated by the merge — ledger it in this
+    // transaction, exactly as a formalize landing does.
+    if let Some(latest_after) = latest_active_formal_version(tx, target)? {
+        record_auto_update_if_latest_moved(
+            tx,
+            target,
+            &latest_after.id,
+            latest_before.as_deref(),
+        )?;
+    }
     Ok(ids)
 }
 
@@ -636,6 +727,79 @@ mod tests {
     }
 
     #[test]
+    fn merge_migrates_source_pin_fallback_and_binned_latest() {
+        let mut conn = setup();
+        version(&conn, "s", "s1", "1.0.0", 10, 0, "zh");
+        version(&conn, "s", "s2", "2.0.0", 20, 1, "zh");
+        version(&conn, "t", "t1", "3.0.0", 30, 0, "en");
+        conn.execute("UPDATE modules SET pinned_in_use_version_id='s1' WHERE id='s'", []).unwrap();
+        conn.execute(
+            "INSERT INTO product_version_fallback(material_id,module_id,version_id) VALUES('mat','s','s1')",
+            [],
+        ).unwrap();
+        // A binned index holding both modules at latest.
+        let index = create_index(&mut conn, "Binned").unwrap();
+        let head = commit_index_entries(&mut conn, &index, "main", "tester", "both latest", &[
+            latest_entry("s1", "zh"),
+            latest_entry("t1", "en"),
+        ]).unwrap();
+        set_index_pins(&mut conn, &index, &head, &[]).unwrap();
+        delete_index(&mut conn, &index).unwrap();
+        merge_modules(&mut conn, &ModuleMergeRequest {
+            source_module_id: "s".into(), target_module_id: "t".into(),
+        }).unwrap();
+        // Source pin migrated (target stood unpinned).
+        assert_eq!(
+            get_module(&conn, "t").unwrap().unwrap().pinned_in_use_version_id.as_deref(),
+            Some("s1")
+        );
+        assert_eq!(latest_active_formal_version(&conn, "t").unwrap().unwrap().id, "s1");
+        // Product fallback followed the module.
+        let fb: (String, String) = conn.query_row(
+            "SELECT module_id,version_id FROM product_version_fallback WHERE material_id='mat'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(fb, ("t".into(), "s1".into()));
+        // Binned index was rebound + deduped; restore is clean.
+        restore_index(&conn, &index).unwrap();
+        let head = get_index_branch_head(&conn, &index, "main").unwrap().unwrap();
+        let entries = read_index_entries(&conn, &head).unwrap();
+        assert_eq!(entries.len(), 1, "binned dual latest dedupes");
+        assert_eq!(entries[0].module_id, "t");
+        let pins = list_index_pins(&conn, &index).unwrap().unwrap();
+        assert_eq!(pins.pins.len(), 1);
+        assert_eq!(pins.pins[0].module_id, "t");
+    }
+
+    #[test]
+    fn merge_latest_flip_writes_update_effect_ledger() {
+        let mut conn = setup();
+        version(&conn, "s", "s1", "9.0.0", 20, 0, "zh");
+        version(&conn, "t", "t1", "1.0.0", 10, 0, "zh");
+        let index = create_index(&mut conn, "Deck").unwrap();
+        let head = commit_index_entries(&mut conn, &index, "main", "tester", "latest", &[
+            latest_entry("t1", "zh"),
+        ]).unwrap();
+        set_index_pins(&mut conn, &index, &head, &[]).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE product_materials(id TEXT, product_id TEXT, ref_kind TEXT, ref_id TEXT);",
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO product_materials VALUES('mat','prod','module_index',?1)",
+            [&index],
+        ).unwrap();
+        merge_modules(&mut conn, &ModuleMergeRequest {
+            source_module_id: "s".into(), target_module_id: "t".into(),
+        }).unwrap();
+        assert_eq!(latest_active_formal_version(&conn, "t").unwrap().unwrap().id, "s1");
+        let events: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM update_effect_events WHERE kind='product' AND object_id='prod' AND version_id='s1'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(events, 1, "latest flip ledgers the auto-updated product");
+    }
+
+    #[test]
     fn binding_guard_is_scoped_to_frozen_languages() {
         // D15: a mark freezing only en does not refuse zh.
         let conn = setup();
@@ -746,10 +910,10 @@ pub(super) fn refresh_latest_pins(tx: &Connection, source: &str) -> rusqlite::Re
 }
 
 fn update_latest_pins(tx: &Connection, source: &str, merging_into: Option<&str>) -> rusqlite::Result<()> {
+    // Binned pin boards re-anchor with the rest (see
+    // rebind_references): the source module is dissolving.
     let mut stmt = tx.prepare(
-        "SELECT DISTINCT index_id FROM module_index_pins WHERE module_id=?1
-         AND NOT EXISTS(SELECT 1 FROM module_index_trash t
-                        WHERE t.index_id=module_index_pins.index_id)",
+        "SELECT DISTINCT index_id FROM module_index_pins WHERE module_id=?1",
     )?;
     let indexes = stmt.query_map([source], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;

@@ -1443,14 +1443,40 @@ fn post_modules_simple_bind_check(local: &LocalStore, body: &Value) -> Result<Va
     let store = local.store.lock().unwrap();
     let probe =
         store.simple_bind_check(&req.source_module_id, &req.target_module_id)?;
-    let preview = store.module_merge_preview(&req.source_module_id, &req.target_module_id)?;
-    Ok(json!({ "probe": probe, "preview": preview }))
+    // A preview failure never blocks the probe itself:
+    // the dialog still stands, with the preview seat
+    // naming the failure instead of the whole drop dying.
+    let (preview, preview_error) =
+        match store.module_merge_preview(&req.source_module_id, &req.target_module_id) {
+            Ok(v) => (v, Value::Null),
+            Err(e) => (Value::Null, json!(e)),
+        };
+    let (simple_preview, simple_preview_error) = if probe.eligible {
+        match store.module_simple_bind_preview(&req.source_module_id, &req.target_module_id) {
+            Ok(v) => (v, Value::Null),
+            Err(e) => (Value::Null, json!(e)),
+        }
+    } else {
+        (Value::Null, Value::Null)
+    };
+    Ok(json!({
+        "probe": probe, "preview": preview, "preview_error": preview_error,
+        "simple_preview": simple_preview, "simple_preview_error": simple_preview_error,
+    }))
 }
 
 fn post_modules_merge_simple_bind(local: &LocalStore, body: &Value) -> Result<Value, String> {
     let req: ModuleMergeRequest = serde_json::from_value(body.clone())
         .map_err(|e| format!("简单绑定请求无效：{e}"))?;
     let mut store = local.store.lock().unwrap();
+    // Stale-preview interception, mirroring the plain
+    // merge: the submitted simple-bind preview must still
+    // be the plan the current wall produces.
+    if let Some(expected) = body.get("preview").filter(|v| !v.is_null()) {
+        if store.module_simple_bind_preview(&req.source_module_id, &req.target_module_id)? != *expected {
+            return Err("版本列表已变化，请重新确认合并".into());
+        }
+    }
     let outcome = store.merge_module_simple_bind(&req)?;
     Ok(json!({ "outcome": outcome }))
 }
@@ -2253,7 +2279,11 @@ fn get_modules_by_id(local: &LocalStore, id: &str) -> Result<Value, String> {
         .get_module_record(id)?
         .ok_or_else(|| "模块不存在".to_string())?;
     let versions = store.list_module_versions(id)?;
-    Ok(json!({ "module": module, "versions": versions }))
+    let number_undo_available = store.module_number_undo_available(id).unwrap_or(false);
+    Ok(json!({
+        "module": module, "versions": versions,
+        "number_undo_available": number_undo_available,
+    }))
 }
 
 fn put_modules_by_id(local: &LocalStore, body: &Value, id: &str) -> Result<Value, String> {

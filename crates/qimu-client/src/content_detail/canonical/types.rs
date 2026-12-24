@@ -636,6 +636,10 @@ pub(crate) struct CanonicalUnit {
     /// Active versions in wall order (position order; the
     /// route already excludes trashed and consumed ones).
     pub versions: Vec<CanonicalVersion>,
+    /// Whether the number-undo seat can fire: the module
+    /// detail read's verdict (snapshot present and the
+    /// wall still matches it). Stale = greyed menu seat.
+    pub number_undo_available: bool,
     /// Recycle-bin versions of this module.
     pub trashed: Vec<CanonicalVersion>,
     pub selected_version: Option<String>,
@@ -772,6 +776,7 @@ impl CanonicalUnit {
             load_error: error,
             module: Value::Null,
             versions: Vec::new(),
+            number_undo_available: false,
             trashed: Vec::new(),
             selected_version: None,
             pages: Vec::new(),

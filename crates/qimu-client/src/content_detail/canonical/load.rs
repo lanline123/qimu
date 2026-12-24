@@ -83,6 +83,10 @@ impl App {
             load_error: String::new(),
             module,
             versions,
+            number_undo_available: resp
+                .get("number_undo_available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             trashed,
             selected_version: None,
             pages: Vec::new(),

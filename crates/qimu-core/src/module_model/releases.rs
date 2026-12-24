@@ -57,7 +57,12 @@ fn next_number(conn: &Connection, index: &str, branch: &str) -> rusqlite::Result
             |r| Ok(SemVer::new(r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    Ok(latest.map_or(SemVer::new(1, 0, 0), |n| n.bumped(Increment::Patch)))
+    match latest {
+        None => Ok(SemVer::new(1, 0, 0)),
+        Some(n) => n.checked_bumped(Increment::Patch).ok_or_else(|| {
+            rusqlite::Error::InvalidParameterName("版本号超出范围".into())
+        }),
+    }
 }
 
 pub(super) fn add_tag(
@@ -201,7 +206,9 @@ pub(super) fn add_tag(
             number.patch
         ])?
     {
-        number = number.bumped(Increment::Patch);
+        number = number.checked_bumped(Increment::Patch).ok_or_else(|| {
+            AddTagError::Friendly("版本号超出范围".into())
+        })?;
     }
     let tag = match label {
         Some(s) => s.to_owned(),
@@ -209,7 +216,9 @@ pub(super) fn add_tag(
             let s = format!("v{}.{}.{}", number.major, number.minor, number.patch);
             if !conn.prepare("SELECT 1 FROM module_index_release_tags WHERE index_id=?1 AND branch=?2 AND tag=?3")?
                 .exists(params![index,branch,s])? {break s}
-            number = number.bumped(Increment::Patch);
+            number = number.checked_bumped(Increment::Patch).ok_or_else(|| {
+            AddTagError::Friendly("版本号超出范围".into())
+        })?;
         },
     };
     conn.execute(

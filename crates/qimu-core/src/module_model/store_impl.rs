@@ -989,12 +989,33 @@ impl crate::store::Store {
     }
 
     pub fn module_merge_preview(&self, source: &str, target: &str) -> Result<serde_json::Value, String> {
-        let (before, after) = numbering::merge_plan(&self.conn, target, source).map_err(|e| e.to_string())?;
+        self.merge_preview_rows(source, target, None)
+    }
+
+    /// The simple-bind result preview: the source formal is
+    /// consumed into the anchor, so the remaining cards
+    /// re-seat without it — a different order/numbering
+    /// than the plain all-versions merge preview.
+    pub fn module_simple_bind_preview(&self, source: &str, target: &str) -> Result<serde_json::Value, String> {
+        let probe = self.simple_bind_check(source, target)?;
+        let exclude = probe.source_formal_version_id.as_deref();
+        self.merge_preview_rows(source, target, exclude)
+    }
+
+    fn merge_preview_rows(&self, source: &str, target: &str, exclude: Option<&str>) -> Result<serde_json::Value, String> {
+        let (before, after) = numbering::merge_plan_excluding(&self.conn, target, source, exclude)
+            .map_err(|e| e.to_string())?;
         let incoming: std::collections::HashSet<_> = self.list_module_versions(source)?
             .into_iter().map(|v| v.id).collect();
         Ok(serde_json::Value::Array(before.into_iter().zip(after).map(|((id, old), (_, new))| {
             serde_json::json!({"id": id, "incoming": incoming.contains(&id), "old": old, "new": new})
         }).collect()))
+    }
+
+    /// Whether the number-undo seat can fire right now
+    /// (snapshot present and the wall still matches it).
+    pub fn module_number_undo_available(&self, module: &str) -> Result<bool, String> {
+        numbering::undo_available(&self.conn, module).map_err(|e| e.to_string())
     }
 
     pub fn simple_bind_check(
