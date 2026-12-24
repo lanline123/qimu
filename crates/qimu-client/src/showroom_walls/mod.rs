@@ -36,6 +36,262 @@ pub(crate) use inbox::*;
 pub(crate) use groups::*;
 pub(crate) use review::*;
 
+/// One partitioned group's rendered layout geometry
+/// (showroom_cards_partitioned): the cards that stood
+/// in the render paired with their ids, and the
+/// placeholder slots the standing seat opened.
+#[derive(Clone, Default)]
+pub(super) struct SrGroupGeom {
+    pub(super) cards: Vec<(String, egui::Rect)>,
+    pub(super) placeholders: Vec<egui::Rect>,
+}
+
+/// One partitioned wall's cross-group drag seat state
+/// (order_seat_partitioned / order_resolve_partitioned):
+/// the previous frame's layout geometry, the standing
+/// seat the render is showing, and the flip guard.
+/// Rides egui temp data keyed by list — the dragfloat
+/// seat's own storage shape, one folder dimension
+/// wider, because the shared seat cannot name a
+/// target group.
+#[derive(Clone, Default)]
+struct SrCrossDrag {
+    dragged: Vec<String>,
+    target: Option<(Option<String>, Option<String>)>,
+    geom_cards: Vec<(String, Option<String>, egui::Rect)>,
+    geom_blocks: Vec<(Option<String>, egui::Rect)>,
+    geom_placeholders: Vec<egui::Rect>,
+    flip_guard: Option<(egui::Pos2, (Option<String>, Option<String>))>,
+}
+
+fn sr_cross_drag_id(list: &str) -> egui::Id {
+    egui::Id::new(("sr-cross-drag", list.to_string()))
+}
+
+fn sr_cross_drag_load(ui: &egui::Ui, list: &str) -> SrCrossDrag {
+    ui.data_mut(|d| d.get_temp::<SrCrossDrag>(sr_cross_drag_id(list)))
+        .unwrap_or_default()
+}
+
+fn sr_cross_drag_store(ui: &egui::Ui, list: &str, state: SrCrossDrag) {
+    ui.data_mut(|d| d.insert_temp(sr_cross_drag_id(list), state));
+}
+
+/// The cross-group seat candidate under the pointer,
+/// pure over the previous frame's geometry: the
+/// standing placeholder slots are a keep zone (a
+/// pointer on the opened slots keeps the seat that
+/// opened them), otherwise the shared drag_seam_target
+/// over every presented group, filtered to landable
+/// folders (the dangling bucket presents but never
+/// lands), with a seat naming a dragged card itself
+/// normalized to the first staying card after it in
+/// the same group — the same physical seat the
+/// placeholder opens at. The #20 wall's candidate,
+/// carried verbatim in shape.
+fn sr_cross_candidate(
+    geom_cards: &[(String, Option<String>, egui::Rect)],
+    geom_blocks: &[(Option<String>, egui::Rect)],
+    geom_placeholders: &[egui::Rect],
+    standing: &Option<(Option<String>, Option<String>)>,
+    dragged: &[String],
+    pos: egui::Pos2,
+    landable: impl Fn(&Option<String>) -> bool,
+) -> Option<(Option<String>, Option<String>)> {
+    if geom_placeholders.iter().any(|r| r.contains(pos))
+        && standing
+            .as_ref()
+            .is_some_and(|(folder, _)| landable(folder))
+    {
+        return standing.clone();
+    }
+    drag_seam_target(geom_cards, geom_blocks, pos, None)
+        .filter(|(folder, _)| landable(folder))
+        .map(|(folder, before)| {
+            let before = match before {
+                Some(bid) if dragged.iter().any(|d| d == &bid) => geom_cards
+                    .iter()
+                    .skip_while(|(id, _, _)| id != &bid)
+                    .skip(1)
+                    .find(|(id, f, _)| {
+                        *f == folder && !dragged.iter().any(|d| d == id)
+                    })
+                    .map(|(id, _, _)| id.clone()),
+                other => other,
+            };
+            (folder, before)
+        })
+}
+
+#[cfg(test)]
+mod sr_cross_drag_tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(100.0, 80.0))
+    }
+
+    // Two presented groups: the folder-less root with
+    // a/b, folder f1 with x/y, an empty folder f2
+    // heading its own block, and a dangling bucket.
+    fn geom() -> (
+        Vec<(String, Option<String>, egui::Rect)>,
+        Vec<(Option<String>, egui::Rect)>,
+    ) {
+        let cards = vec![
+            ("a".to_string(), None, rect(0.0, 0.0)),
+            ("b".to_string(), None, rect(112.0, 0.0)),
+            ("x".to_string(), Some("f1".to_string()), rect(0.0, 120.0)),
+            ("y".to_string(), Some("f1".to_string()), rect(112.0, 120.0)),
+            (
+                "z".to_string(),
+                Some("gone".to_string()),
+                rect(0.0, 360.0),
+            ),
+        ];
+        let blocks = vec![
+            (None, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 100.0))),
+            (
+                Some("f1".to_string()),
+                egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(400.0, 220.0)),
+            ),
+            (
+                Some("f2".to_string()),
+                egui::Rect::from_min_max(egui::pos2(0.0, 220.0), egui::pos2(400.0, 300.0)),
+            ),
+            (
+                Some("gone".to_string()),
+                egui::Rect::from_min_max(egui::pos2(0.0, 300.0), egui::pos2(400.0, 460.0)),
+            ),
+        ];
+        (cards, blocks)
+    }
+
+    fn landable(folder: &Option<String>) -> bool {
+        match folder {
+            None => true,
+            Some(fid) => fid == "f1" || fid == "f2",
+        }
+    }
+
+    #[test]
+    fn seat_crosses_into_another_group() {
+        let (cards, blocks) = geom();
+        // Dragging a (root) over x's left half seats in
+        // f1 in front of x; over y's right half appends
+        // to f1.
+        let dragged = vec!["a".to_string()];
+        assert_eq!(
+            sr_cross_candidate(
+                &cards,
+                &blocks,
+                &[],
+                &None,
+                &dragged,
+                egui::pos2(20.0, 160.0),
+                landable,
+            ),
+            Some((Some("f1".to_string()), Some("x".to_string())))
+        );
+        assert_eq!(
+            sr_cross_candidate(
+                &cards,
+                &blocks,
+                &[],
+                &None,
+                &dragged,
+                egui::pos2(190.0, 160.0),
+                landable,
+            ),
+            Some((Some("f1".to_string()), None))
+        );
+    }
+
+    #[test]
+    fn empty_group_and_empty_root_land() {
+        let (cards, blocks) = geom();
+        let dragged = vec!["a".to_string(), "b".to_string()];
+        // The empty folder f2's block appends.
+        assert_eq!(
+            sr_cross_candidate(
+                &cards,
+                &blocks,
+                &[],
+                &None,
+                &dragged,
+                egui::pos2(200.0, 260.0),
+                landable,
+            ),
+            Some((Some("f2".to_string()), None))
+        );
+        // The root block's blank appends to 未分类.
+        assert_eq!(
+            sr_cross_candidate(
+                &cards,
+                &blocks,
+                &[],
+                &None,
+                &vec!["x".to_string()],
+                egui::pos2(300.0, 40.0),
+                landable,
+            ),
+            Some((None, None))
+        );
+    }
+
+    #[test]
+    fn dangling_bucket_never_lands() {
+        let (cards, blocks) = geom();
+        assert_eq!(
+            sr_cross_candidate(
+                &cards,
+                &blocks,
+                &[],
+                &None,
+                &vec!["a".to_string()],
+                egui::pos2(20.0, 400.0),
+                landable,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn placeholder_keep_zone_and_dragged_normalize() {
+        let (cards, blocks) = geom();
+        let dragged = vec!["a".to_string()];
+        let standing = Some((Some("f1".to_string()), Some("x".to_string())));
+        // A pointer on the opened slot keeps the seat
+        // even where the seam target would append.
+        assert_eq!(
+            sr_cross_candidate(
+                &cards,
+                &blocks,
+                &[rect(300.0, 120.0)],
+                &standing,
+                &dragged,
+                egui::pos2(320.0, 160.0),
+                landable,
+            ),
+            standing
+        );
+        // A seat in front of the dragged card itself
+        // normalizes to the first staying card after it.
+        assert_eq!(
+            sr_cross_candidate(
+                &cards,
+                &blocks,
+                &[],
+                &None,
+                &dragged,
+                egui::pos2(20.0, 40.0),
+                landable,
+            ),
+            Some((None, Some("b".to_string())))
+        );
+    }
+}
+
 impl App {
     /// Sidebar zone header (user ruling 2026-11-24): the zone's
     /// label on the left, its create button at the row's right
@@ -1213,16 +1469,22 @@ impl App {
         // below on every render); the landing reads the
         // standing seat back (order_resolve_*), so the
         // drop is exactly the placeholder shown. A group
-        // the batch does not stand in — another folder
-        // section, the favorites beside the local decks —
-        // renders as it always has: the reorder never
-        // leaves its home group, and neither does the
-        // placeholder.
+        // the batch does not stand in renders as it
+        // always has on the flat walls. The partitioned
+        // walls (the org folder form, the 我的 local
+        // decks) do not seat here at all: their seat
+        // crosses folder groups and lives in
+        // showroom_cards_partitioned / the cross-group
+        // seat machine below (the #20 / #30 caliber,
+        // carried to the showroom 2026-12-24) — the
+        // favorites group beside the local decks must
+        // not grow a second placeholder for a local
+        // drag whose id a favorite happens to share.
         let press = self
             .showroom
             .order_press
             .as_ref()
-            .filter(|p| p.gate.armed)
+            .filter(|p| p.gate.armed && p.list != "showroom:library")
             .cloned();
         let dragged: Vec<String> =
             press.as_ref().map(|p| p.ids.clone()).unwrap_or_default();
@@ -1353,6 +1615,110 @@ impl App {
             }
         }
         ui.spacing_mut().item_spacing = prev_spacing;
+    }
+
+    /// One folder group of a partitioned showroom wall
+    /// (the org folder form, the 我的 local decks)
+    /// under the cross-group drag seat: while a seat
+    /// stands, the dragged batch leaves every group —
+    /// the source group collapses — and one placeholder
+    /// slot per dragged card opens in the seat's group
+    /// at the seat, the staying cards shifting aside on
+    /// the shared animation (the #20 wall's form). With
+    /// no seat standing (no drag, the pointer over the
+    /// sidebar, a seat that cannot land) the group
+    /// renders in its standing order, dragged cards
+    /// included under the armed wash. An empty group
+    /// renders only its placeholder slots when the seat
+    /// stands in it, so an empty folder / empty 未分类
+    /// is a landing like any other. Answers the layout
+    /// geometry the seat machine stores for the next
+    /// frame: the rendered cards paired with their ids
+    /// (never a zip against the standing list, which
+    /// the lifted batch would misalign) and the
+    /// placeholder slots' rects (the keep zone).
+    pub(super) fn showroom_cards_partitioned(
+        &mut self,
+        ui: &mut egui::Ui,
+        wall_w: f32,
+        items: &[Value],
+        ids: &[String],
+        folder: &Option<String>,
+        seat: &Option<(Option<String>, Option<String>)>,
+        dragged: &[String],
+        mut card: impl FnMut(&mut Self, &mut egui::Ui, &Value, f32),
+    ) -> SrGroupGeom {
+        let mut geom = SrGroupGeom::default();
+        if items.is_empty()
+            && !matches!(seat, Some((target, _)) if target == folder)
+        {
+            return geom;
+        }
+        let prev_spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
+        let (columns, card_w) = card_grid(wall_w);
+        let slots: Vec<Option<String>> = match seat {
+            Some((target, before)) if target == folder => {
+                drag_placeholder_order(ids, dragged, before.as_deref())
+            }
+            Some(_) => ids
+                .iter()
+                .filter(|id| !dragged.contains(id))
+                .cloned()
+                .map(Some)
+                .collect(),
+            None => ids.iter().cloned().map(Some).collect(),
+        };
+        let by_id: std::collections::HashMap<&str, &Value> = ids
+            .iter()
+            .map(String::as_str)
+            .zip(items.iter())
+            .collect();
+        let card_h = card_height(card_w);
+        for row in slots.chunks(columns.max(1)) {
+            ui.horizontal_top(|ui| {
+                for slot in row {
+                    match slot {
+                        Some(id) => {
+                            if let Some(item) = by_id.get(id.as_str()) {
+                                if seat.is_some() {
+                                    let this = &mut *self;
+                                    let card_fn = &mut card;
+                                    let (rect, _) = dragfloat_slot(
+                                        ui,
+                                        egui::vec2(card_w, card_h),
+                                        id,
+                                        |ui| card_fn(this, ui, item, card_w),
+                                    );
+                                    geom.cards.push((id.clone(), rect));
+                                } else {
+                                    let frame_start =
+                                        self.showroom.frame_rects.len();
+                                    card(self, ui, item, card_w);
+                                    if let Some(rect) = self
+                                        .showroom
+                                        .frame_rects
+                                        .get(frame_start)
+                                    {
+                                        geom.cards.push((id.clone(), *rect));
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            let rect = dragfloat_placeholder_slot(
+                                ui,
+                                egui::vec2(card_w, card_h),
+                            );
+                            self.showroom.frame_rects.push(rect);
+                            geom.placeholders.push(rect);
+                        }
+                    }
+                }
+            });
+        }
+        ui.spacing_mut().item_spacing = prev_spacing;
+        geom
     }
 
     /// 演示墙卡的剪切态判定（用户裁定 2026-12-21）：一
@@ -1983,6 +2349,141 @@ impl App {
         }
     }
 
+    /// Land a partitioned wall drag's drop at its
+    /// (folder, before) seat (cross-group landing,
+    /// 2026-12-24, the #20 / #30 caliber): the whole
+    /// batch refiles into the target group first —
+    /// plaza items through set_plaza_item_folder, local
+    /// decks through set_library_item_folder, the very
+    /// writebacks the sidebar tree drop and the move
+    /// menu apply — then seats in front of `before`
+    /// (None = the target group's end) through the
+    /// standing seat list, whose semantics do not
+    /// change: the grouping partitions the one order,
+    /// so seating before a target-group card, or at the
+    /// order's end for a group append, is exactly the
+    /// placeholder the wall showed. Members already
+    /// filed in the target group ride as silent
+    /// partners whose seats still settle; a member
+    /// whose assignment names a gone folder presents
+    /// in the 未分类 group and a root landing clears
+    /// that dangling assignment to match. A drop that
+    /// changes neither folder nor seat stays silent.
+    /// The filing joins the history as the folder-tree
+    /// drop's own record, ahead of the seat record the
+    /// org move writes, so undo walks the gesture back
+    /// seat first, filing second.
+    fn order_land_partitioned(
+        &mut self,
+        press: &DeckOrderPress,
+        folder: Option<String>,
+        before: Option<String>,
+    ) {
+        let library = match press.list.as_str() {
+            "showroom:library" => true,
+            "showroom:org" => false,
+            _ => return,
+        };
+        if let Some(b) = &before {
+            if press.ids.contains(b) {
+                return;
+            }
+        }
+        let scope = if library { "library" } else { "showroom" };
+        let target = folder.clone().unwrap_or_default();
+        let folder_name = if target.is_empty() {
+            tr("未分类").to_string()
+        } else {
+            match self
+                .folders
+                .iter()
+                .find(|f| s(f, "id") == target && s(f, "scope") == scope)
+            {
+                Some(f) => s(f, "name"),
+                None => {
+                    // The dangling bucket presents but
+                    // never lands: a target that is no
+                    // longer a folder of the scope files
+                    // nothing, the folder-tree drop's
+                    // honest failure.
+                    self.msg = tr("移动失败：目标文件夹不存在").into();
+                    return;
+                }
+            }
+        };
+        let current = self.order_current(&press.list);
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for id in &press.ids {
+            let cur = if library {
+                self.library_folder_of(id)
+            } else {
+                self.plaza_folder_of(id)
+            };
+            if cur != target {
+                entries.push((id.clone(), cur));
+            }
+        }
+        for (id, _) in &entries {
+            if library {
+                self.set_library_item_folder(id, &target);
+            } else {
+                self.set_plaza_item_folder(id, &target);
+            }
+        }
+        if !entries.is_empty() {
+            crate::page_history::PAGE_REF_HISTORY
+                .lock()
+                .unwrap()
+                .record(crate::page_history::RefOpRecord::ShowroomFiled {
+                    channel: if library {
+                        crate::page_history::FiledChannel::Library
+                    } else {
+                        crate::page_history::FiledChannel::Plaza
+                    },
+                    entries: entries
+                        .iter()
+                        .map(|(id, cur)| {
+                            (id.clone(), cur.clone(), target.clone())
+                        })
+                        .collect(),
+                });
+            self.changed(if library {
+                Change::Library
+            } else {
+                Change::ShowroomLive
+            });
+        }
+        // Seat after the refile. The org move speaks
+        // its own move line when the seat changes; a
+        // filing overwrites it below, so one gesture
+        // speaks once.
+        let landed = if library {
+            self.reorder(&press.list, &current, &press.ids, before.as_deref())
+        } else {
+            self.deck_order_move(press.ids.clone(), before);
+            false
+        };
+        if !entries.is_empty() {
+            let moved = entries.len();
+            self.msg = if moved == 1 {
+                craft_i18n::fmt(
+                    tr("已把演示移入文件夹「{folder}」"),
+                    &[("folder", &folder_name)],
+                )
+            } else {
+                craft_i18n::fmt(
+                    tr("已把 {n} 份演示移入文件夹「{folder}」"),
+                    &[("n", &moved.to_string()), ("folder", &folder_name)],
+                )
+            };
+        } else if landed {
+            self.msg = craft_i18n::fmt(
+                tr("已移动 {n} 份演示"),
+                &[("n", &press.ids.len().to_string())],
+            );
+        }
+    }
+
     /// Whether a sibling folder-drag press already paints
     /// the one drag ghost (the home zones arm the folder
     /// press and the order press on the same long press;
@@ -2055,49 +2556,170 @@ impl App {
         }
     }
 
-    /// The partitioned order resolve for one list (line
-    /// B, the 我的 local decks): the shared
-    /// partitioned_drag_resolve restricted to the dragged
-    /// batch's home folder section.
+    /// Resolve this frame's cross-group placeholder
+    /// seat for a partitioned wall (the org folder
+    /// form, the 我的 local decks), before its groups
+    /// render: (folder, seat-before id) over every
+    /// group the wall presents — the wall landing
+    /// crosses folders, the #20 caliber carried here
+    /// 2026-12-24 — or None when no seat stands: the
+    /// pointer outside the wall clip (over the sidebar,
+    /// whose filing frame is the protagonist there),
+    /// over a group that cannot land (a folder gone
+    /// from the scope; the folder-less root is the
+    /// 未分类 landing), or, with `guard_above_first`,
+    /// above the first presented group where another
+    /// list stands (the favorites above the local
+    /// decks — a local drag over them lands nothing,
+    /// never the first group's edge seat). Under a
+    /// filter anchor only the presented groups stand
+    /// in the geometry, so only they can land.
+    ///
+    /// The hit test reads the previous frame's layout
+    /// geometry (stored by order_resolve_partitioned
+    /// on every render, drag or not, so the arm frame
+    /// already has it), never this frame's: the
+    /// placeholder this seat opens shifts the very
+    /// cards the pointer is judged against. The #20
+    /// wall's three disciplines keep the seat from
+    /// oscillating: the standing placeholder slots are
+    /// a keep zone, a seat naming a dragged card
+    /// normalizes to the first staying card after it,
+    /// and flip hysteresis refuses a flip straight
+    /// back within 16px of the crossing. The shared
+    /// dragfloat seat cannot carry this — its standing
+    /// seat has no folder dimension and seats only in
+    /// the batch's home group — so the partitioned
+    /// walls keep their own seat state in egui temp
+    /// data, keyed by list, exactly as dragfloat keeps
+    /// its own; nothing here outlives the drag.
+    pub(super) fn order_seat_partitioned(
+        &mut self,
+        ui: &egui::Ui,
+        list: &str,
+        scope: &str,
+        guard_above_first: bool,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let mut state = sr_cross_drag_load(ui, list);
+        let press = self
+            .showroom
+            .order_press
+            .clone()
+            .filter(|p| p.list == list && p.gate.armed);
+        let Some(press) = press else {
+            if state.target.is_some() || !state.dragged.is_empty() {
+                state.target = None;
+                state.flip_guard = None;
+                state.dragged.clear();
+                sr_cross_drag_store(ui, list, state);
+            }
+            return None;
+        };
+        if state.dragged != press.ids {
+            state.dragged = press.ids.clone();
+            state.target = None;
+            state.flip_guard = None;
+        }
+        let pos = ui
+            .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))?;
+        if !ui.clip_rect().contains(pos) {
+            state.target = None;
+            state.flip_guard = None;
+            sr_cross_drag_store(ui, list, state);
+            return None;
+        }
+        if let Some((guard_pos, _)) = &state.flip_guard {
+            if pos.distance(*guard_pos) > 16.0 {
+                state.flip_guard = None;
+            }
+        }
+        let above_first = guard_above_first
+            && state
+                .geom_blocks
+                .first()
+                .is_some_and(|(_, block)| pos.y < block.top());
+        let candidate = if above_first {
+            None
+        } else {
+            sr_cross_candidate(
+                &state.geom_cards,
+                &state.geom_blocks,
+                &state.geom_placeholders,
+                &state.target,
+                &press.ids,
+                pos,
+                |folder| match folder {
+                    None => true,
+                    Some(fid) => self
+                        .folders
+                        .iter()
+                        .any(|f| s(f, "id") == *fid && s(f, "scope") == scope),
+                },
+            )
+        };
+        let candidate = match (&candidate, &state.target, &state.flip_guard) {
+            (Some(next), Some(standing), Some((_, left)))
+                if next == left && next != standing =>
+            {
+                Some(standing.clone())
+            }
+            _ => candidate,
+        };
+        if candidate != state.target {
+            state.flip_guard = match (&state.target, &candidate) {
+                (Some(left), Some(_)) => Some((pos, left.clone())),
+                _ => None,
+            };
+            state.target = candidate.clone();
+        }
+        sr_cross_drag_store(ui, list, state);
+        candidate
+    }
+
+    /// The partitioned walls' post-render half: store
+    /// this frame's layout geometry as the next frame's
+    /// seat hit test (every render, drag or not — the
+    /// arm frame reads the geometry the standing wall
+    /// left), paint the float unless a sibling folder
+    /// press already paints it, and on release land
+    /// exactly the seat the render showed
+    /// (order_seat_partitioned's verdict, handed back
+    /// by the caller), inside the wall clip only: a
+    /// release over the sidebar files through the tree
+    /// or cancels, never reseats. The blocks are made
+    /// contiguous on the way in — each block's foot
+    /// extends to the next group's head — so the
+    /// spacing between groups is the upper group's
+    /// append seat, never a dead gap the seam target
+    /// would read as the last group's.
     pub(super) fn order_resolve_partitioned(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &egui::Ui,
         list: &str,
-        cards: &[(String, Option<String>, egui::Rect)],
-        blocks: &[(Option<String>, egui::Rect)],
-        home: &Option<String>,
+        cards: Vec<(String, Option<String>, egui::Rect)>,
+        mut blocks: Vec<(Option<String>, egui::Rect)>,
+        placeholders: Vec<egui::Rect>,
+        seat: Option<(Option<String>, Option<String>)>,
     ) {
-        let Some(press) = self.showroom.order_press.clone() else {
+        for at in 0..blocks.len().saturating_sub(1) {
+            let next_top = blocks[at + 1].1.top();
+            if blocks[at].1.bottom() < next_top {
+                blocks[at].1.max.y = next_top;
+            }
+        }
+        let mut state = sr_cross_drag_load(ui, list);
+        state.geom_cards = cards;
+        state.geom_blocks = blocks;
+        state.geom_placeholders = placeholders;
+        sr_cross_drag_store(ui, list, state);
+        let Some(press) = self
+            .showroom
+            .order_press
+            .clone()
+            .filter(|p| p.list == list && p.gate.armed)
+        else {
             return;
         };
-        if press.list != list || !press.gate.armed {
-            return;
-        }
-        // The placeholder seat is the drop, as on the flat
-        // walls: it stands in the batch's home group only
-        // (showroom_cards seats it there), so the
-        // partitioned restriction — a reorder never
-        // refiles — is the placeholder's own shape now.
-        let active_key = format!("showroom-order:{list}");
-        if let Some(before) = dragfloat_active_before_for(ui, &active_key, &press.ids) {
-            if self.order_ghost_free() {
-                self.sr_paint_drag_float(
-                    ui,
-                    &press.ids,
-                    &press.title,
-                    press.grab,
-                    press.size,
-                );
-            }
-            let inside = ui
-                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
-                .is_some_and(|pos| ui.clip_rect().contains(pos));
-            if inside && ui.input(|i| i.pointer.any_released()) {
-                dragfloat_clear(ui, &active_key);
-                self.order_land(&press, before);
-            }
-            return;
-        }
         if self.order_ghost_free() {
             self.sr_paint_drag_float(
                 ui,
@@ -2107,10 +2729,23 @@ impl App {
                 press.size,
             );
         }
-        if let Some(before) =
-            partitioned_drag_resolve(ui, &press.seat(), cards, blocks, &[], home, false)
-        {
-            self.order_land(&press, before);
+        if ui.input(|i| i.pointer.any_released()) {
+            let inside = ui
+                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                .is_some_and(|pos| ui.clip_rect().contains(pos));
+            // The gesture ends here either way: a seat
+            // left standing would seed the next drag of
+            // the same batch.
+            let mut state = sr_cross_drag_load(ui, list);
+            state.target = None;
+            state.flip_guard = None;
+            state.dragged.clear();
+            sr_cross_drag_store(ui, list, state);
+            if inside {
+                if let Some((folder, before)) = seat {
+                    self.order_land_partitioned(&press, folder, before);
+                }
+            }
         }
     }
 

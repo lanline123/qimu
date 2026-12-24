@@ -182,113 +182,175 @@ impl App {
                 }
                 let groups = self.plaza_folder_groups(&items);
                 let has_folders = groups.iter().any(|(fid, _, _, _, _)| !fid.is_empty());
-                // The order drag's partitioned geometry
-                // (tail line A, the library wall's shape):
-                // every card's folder partition and rect,
-                // every group's block -- collected with the
-                // render for the resolve below.
+                // The cross-group drag seat, resolved
+                // before the groups render off the
+                // previous frame's geometry
+                // (order_seat_partitioned): the wall
+                // landing crosses folder groups, the
+                // source group collapses and the target
+                // group opens the placeholder slots, the
+                // #20 / #30 caliber (2026-12-24). The
+                // same long press that arms the
+                // move-to-folder drag arms this order
+                // press (the dual-press shape); the drop
+                // resolves by where the pointer stands --
+                // the sidebar tree files, the wall
+                // refiles and seats at the seam, landing
+                // on the merged wall's seat list
+                // (showroom:org).
+                let seat =
+                    self.order_seat_partitioned(ui, "showroom:org", "showroom", false);
+                let dragged: Vec<String> = self
+                    .showroom
+                    .order_press
+                    .as_ref()
+                    .filter(|press| press.list == "showroom:org" && press.gate.armed)
+                    .map(|press| press.ids.clone())
+                    .unwrap_or_default();
+                // The order drag's partitioned geometry:
+                // every rendered card's folder partition
+                // and rect, every group's block (spanning
+                // the wall clip, header top to group
+                // foot), the placeholder slots -- stored
+                // by the resolve below as the next
+                // frame's seat hit test.
+                let wall_clip = ui.clip_rect();
                 let mut order_cards: Vec<(String, Option<String>, egui::Rect)> =
                     Vec::new();
                 let mut order_blocks: Vec<(Option<String>, egui::Rect)> = Vec::new();
+                let mut order_placeholders: Vec<egui::Rect> = Vec::new();
                 if !has_folders {
-                    let start = self.showroom.frame_rects.len();
-                    self.showroom_cards(ui, wall_w, &items, Self::showroom_plaza_card);
-                    let mut block: Option<egui::Rect> = None;
-                    for (item, rect) in items
-                        .iter()
-                        .zip(self.showroom.frame_rects[start..].iter())
-                    {
-                        order_cards.push((s(item, "id"), None, *rect));
-                        block = Some(block.map_or(*rect, |b| b.union(*rect)));
+                    // No folder this client knows: the one
+                    // folder-less group is the whole wall,
+                    // still through the partitioned seat.
+                    let group_top = ui.cursor().top();
+                    let ids: Vec<String> =
+                        items.iter().map(|item| s(item, "id")).collect();
+                    let geom = self.showroom_cards_partitioned(
+                        ui,
+                        wall_w,
+                        &items,
+                        &ids,
+                        &None,
+                        &seat,
+                        &dragged,
+                        Self::showroom_plaza_card,
+                    );
+                    for (id, rect) in geom.cards {
+                        order_cards.push((id, None, rect));
                     }
-                    if let Some(block) = block {
-                        order_blocks.push((None, block));
+                    order_placeholders.extend(geom.placeholders);
+                    if !items.is_empty() {
+                        order_blocks.push((
+                            None,
+                            egui::Rect::from_min_max(
+                                egui::pos2(wall_clip.left(), group_top),
+                                egui::pos2(wall_clip.right(), ui.cursor().top()),
+                            ),
+                        ));
                     }
                 } else {
+                    // The empty folder-less group's landing
+                    // (the #20 wall's form): the partition
+                    // heads no group for an empty root, so
+                    // while a wall drag is armed -- and
+                    // only then, the standing wall
+                    // unchanged -- the root group heads the
+                    // wall as a header-only block the drop
+                    // can land on. Never under a filter
+                    // anchor: the root stands outside its
+                    // subtree, and the wall must not
+                    // pretend a landing it would not make
+                    // (the filter state lands only on the
+                    // groups it presents).
+                    if self.showroom.folder_anchor.is_none()
+                        && !dragged.is_empty()
+                        && !groups.iter().any(|(fid, _, _, _, _)| fid.is_empty())
+                    {
+                        let group_top = ui.cursor().top();
+                        let hdr = group_header(ui, tr("未分类"), None, 0, |_| {});
+                        self.showroom.frame_rects.push(hdr);
+                        let geom = self.showroom_cards_partitioned(
+                            ui,
+                            wall_w,
+                            &[],
+                            &[],
+                            &None,
+                            &seat,
+                            &dragged,
+                            Self::showroom_plaza_card,
+                        );
+                        order_placeholders.extend(geom.placeholders);
+                        order_blocks.push((
+                            None,
+                            egui::Rect::from_min_max(
+                                egui::pos2(wall_clip.left(), group_top),
+                                egui::pos2(wall_clip.right(), ui.cursor().top()),
+                            ),
+                        ));
+                        ui.add_space(12.0);
+                    }
                     for (gi, (fid, name, note, depth, list)) in groups.iter().enumerate() {
                         let folder = if fid.is_empty() {
                             None
                         } else {
                             Some(fid.clone())
                         };
-                        let mut block: Option<egui::Rect> = None;
-                        if fid.is_empty() {
-                            // The folder-less lead group:
-                            // no header, a 14px lead-in
-                            // when it follows a folder
-                            // block (filter states).
+                        // The group's block reads from its
+                        // head: the header's top for a
+                        // folder group, the lead cards' top
+                        // for the folder-less group (its
+                        // 14px lead-in belongs to the
+                        // previous block's foot).
+                        let group_top = if fid.is_empty() {
                             if gi > 0 {
                                 ui.add_space(14.0);
                             }
-                            let start = self.showroom.frame_rects.len();
-                            self.showroom_cards(ui, wall_w, list, Self::showroom_plaza_card);
-                            for (item, rect) in list
-                                .iter()
-                                .zip(self.showroom.frame_rects[start..].iter())
-                            {
-                                order_cards
-                                    .push((s(item, "id"), folder.clone(), *rect));
-                                block = Some(block.map_or(*rect, |b| b.union(*rect)));
-                            }
+                            ui.cursor().top()
                         } else {
+                            let top = ui.cursor().top();
                             let hdr = group_header(ui, name, Some(note.as_str()), *depth, |_| {});
                             if matches!(&folder_scroll, Some(Some(want)) if want == fid) {
                                 ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
                             }
-                            block = Some(hdr);
-                            let start = self.showroom.frame_rects.len();
-                            self.showroom_cards(ui, wall_w, list, Self::showroom_plaza_card);
-                            for (item, rect) in list
-                                .iter()
-                                .zip(self.showroom.frame_rects[start..].iter())
-                            {
-                                order_cards
-                                    .push((s(item, "id"), folder.clone(), *rect));
-                                block = Some(block.map_or(*rect, |b| b.union(*rect)));
-                            }
-                            ui.add_space(12.0);
+                            top
+                        };
+                        let ids: Vec<String> =
+                            list.iter().map(|item| s(item, "id")).collect();
+                        let geom = self.showroom_cards_partitioned(
+                            ui,
+                            wall_w,
+                            list,
+                            &ids,
+                            &folder,
+                            &seat,
+                            &dragged,
+                            Self::showroom_plaza_card,
+                        );
+                        for (id, rect) in geom.cards {
+                            order_cards.push((id, folder.clone(), rect));
                         }
-                        if let Some(block) = block {
-                            order_blocks.push((folder, block));
+                        order_placeholders.extend(geom.placeholders);
+                        order_blocks.push((
+                            folder,
+                            egui::Rect::from_min_max(
+                                egui::pos2(wall_clip.left(), group_top),
+                                egui::pos2(wall_clip.right(), ui.cursor().top()),
+                            ),
+                        ));
+                        if !fid.is_empty() {
+                            ui.add_space(12.0);
                         }
                     }
                 }
-                // The folder form's in-wall reorder (tail
-                // line A): the same long press that arms
-                // the move-to-folder drag arms this order
-                // press (the library / inbox dual-press
-                // shape); the drop resolves by where the
-                // pointer stands -- the sidebar tree files,
-                // the wall reseats within the batch's home
-                // folder group, landing on the merged
-                // wall's seat list (showroom:org).
-                // The home group reads off the groups
-                // themselves, not the collected rects:
-                // while the placeholder stands the dragged
-                // cards leave the render, so the rect zip
-                // no longer names them (drag-float batch).
-                let home = self.showroom.order_press.as_ref().and_then(|press| {
-                    groups.iter().find_map(|(fid, _, _, _, list)| {
-                        list.iter()
-                            .any(|item| press.ids.iter().any(|t| t == &s(item, "id")))
-                            .then(|| {
-                                if fid.is_empty() {
-                                    None
-                                } else {
-                                    Some(fid.clone())
-                                }
-                            })
-                    })
-                });
-                if let Some(home) = home {
-                    self.order_resolve_partitioned(
-                        ui,
-                        "showroom:org",
-                        &order_cards,
-                        &order_blocks,
-                        &home,
-                    );
-                }
+                self.order_resolve_partitioned(
+                    ui,
+                    "showroom:org",
+                    order_cards,
+                    order_blocks,
+                    order_placeholders,
+                    seat,
+                );
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {

@@ -201,6 +201,7 @@ impl App {
                 let fav_start = self.showroom.frame_rects.len();
                 let mut local_cards: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
                 let mut local_blocks: Vec<(Option<String>, egui::Rect)> = Vec::new();
+                let mut local_placeholders: Vec<egui::Rect> = Vec::new();
                 if fav_nonempty {
                     // Source-group header (user ruling
                     // 2026-12-05: the library wall's
@@ -514,6 +515,33 @@ impl App {
                 if fav_nonempty && local_nonempty {
                     ui.add_space(18.0);
                 }
+                // The cross-group drag seat for the local
+                // decks, resolved before their sections
+                // render off the previous frame's
+                // geometry (order_seat_partitioned): the
+                // wall landing crosses library folders,
+                // the source section collapses and the
+                // target section opens the placeholder
+                // slots, the #20 / #30 caliber
+                // (2026-12-24). The favorites above are
+                // another list: a local drag over them
+                // stands no seat (guard_above_first).
+                let seat = self.order_seat_partitioned(
+                    ui,
+                    "showroom:library",
+                    "library",
+                    fav_nonempty,
+                );
+                let dragged: Vec<String> = self
+                    .showroom
+                    .order_press
+                    .as_ref()
+                    .filter(|press| {
+                        press.list == "showroom:library" && press.gate.armed
+                    })
+                    .map(|press| press.ids.clone())
+                    .unwrap_or_default();
+                let wall_clip = ui.clip_rect();
                 // The local decks in their folder sections
                 // (partitioned above): each section heads
                 // with the shared group header — an empty
@@ -523,10 +551,53 @@ impl App {
                 // header to the top (the header always
                 // builds, empty included, so its rect is
                 // real; "" is the 未分类 section).
-                for (at, sec) in local_sections.iter().enumerate() {
-                    if at > 0 {
+                // The empty folder-less section's landing
+                // (the #20 wall's form): the partition
+                // heads no section for an empty root, so
+                // while a local drag is armed -- and only
+                // then, the standing wall unchanged --
+                // 未分类 heads the local decks as a
+                // header-only block the drop can land
+                // on. Never under the filter anchor (the
+                // root stands outside its subtree) and
+                // never while searching (the presented
+                // sections are the only landings then,
+                // empty folders included in that rule).
+                let mut section_at = 0usize;
+                if lib_anchor_set.is_none()
+                    && !searching
+                    && !dragged.is_empty()
+                    && !local_sections.iter().any(|sec| sec.key.is_empty())
+                {
+                    let group_top = ui.cursor().top();
+                    let hdr = group_header(ui, tr("未分类"), None, 0, |_| {});
+                    self.showroom.frame_rects.push(hdr);
+                    let geom = self.showroom_cards_partitioned(
+                        ui,
+                        wall_w,
+                        &[],
+                        &[],
+                        &None,
+                        &seat,
+                        &dragged,
+                        Self::showroom_local_card,
+                    );
+                    local_placeholders.extend(geom.placeholders);
+                    local_blocks.push((
+                        None,
+                        egui::Rect::from_min_max(
+                            egui::pos2(wall_clip.left(), group_top),
+                            egui::pos2(wall_clip.right(), ui.cursor().top()),
+                        ),
+                    ));
+                    section_at += 1;
+                }
+                for sec in local_sections.iter() {
+                    if section_at > 0 {
                         ui.add_space(8.0);
                     }
+                    section_at += 1;
+                    let group_top = ui.cursor().top();
                     let hdr = group_header(
                         ui,
                         &sec.label,
@@ -537,27 +608,32 @@ impl App {
                     if matches!(&library_scroll, Some(Some(want)) if want == &sec.key) {
                         ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
                     }
-                    let sec_start = self.showroom.frame_rects.len();
-                    self.showroom_cards(ui, wall_w, &sec.rows, Self::showroom_local_card);
                     let folder = if sec.key.is_empty() {
                         None
                     } else {
                         Some(sec.key.clone())
                     };
-                    let mut sec_bottom = hdr.bottom();
-                    for (row, rect) in sec
-                        .rows
-                        .iter()
-                        .zip(self.showroom.frame_rects[sec_start..].iter())
-                    {
-                        local_cards.push((s(row, "id"), folder.clone(), *rect));
-                        sec_bottom = sec_bottom.max(rect.bottom());
+                    let ids: Vec<String> =
+                        sec.rows.iter().map(|row| s(row, "id")).collect();
+                    let geom = self.showroom_cards_partitioned(
+                        ui,
+                        wall_w,
+                        &sec.rows,
+                        &ids,
+                        &folder,
+                        &seat,
+                        &dragged,
+                        Self::showroom_local_card,
+                    );
+                    for (id, rect) in geom.cards {
+                        local_cards.push((id, folder.clone(), rect));
                     }
+                    local_placeholders.extend(geom.placeholders);
                     local_blocks.push((
                         folder,
                         egui::Rect::from_min_max(
-                            egui::pos2(hdr.left(), hdr.top()),
-                            egui::pos2(hdr.right(), sec_bottom),
+                            egui::pos2(wall_clip.left(), group_top),
+                            egui::pos2(wall_clip.right(), ui.cursor().top()),
                         ),
                     ));
                 }
@@ -606,44 +682,26 @@ impl App {
                         &mut self.page_ref.target,
                     );
                 }
-                // The order drags' resolves (line B):
-                // favorites flat over their card rects,
-                // the local decks partitioned to the
-                // dragged batch's home folder section.
+                // The order drags' resolves: favorites
+                // flat over their card rects, the local
+                // decks through the cross-group seat the
+                // sections rendered (the geometry stored
+                // for the next frame's seat, the release
+                // landing the seat shown).
                 let fav_order_rects: Vec<(String, egui::Rect)> = fav_items
                     .iter()
                     .map(|e| s(e, "item_id"))
                     .zip(fav_rects.iter().cloned())
                     .collect();
                 self.order_resolve_flat(ui, "favorites", &fav_order_rects);
-                // The home section reads off the sections
-                // themselves, not the collected rects:
-                // while the placeholder stands the dragged
-                // cards leave the render, so the rect zip
-                // no longer names them (drag-float batch).
-                let home = self.showroom.order_press.as_ref().and_then(|press| {
-                    local_sections.iter().find_map(|sec| {
-                        sec.rows
-                            .iter()
-                            .any(|row| press.ids.iter().any(|t| t == &s(row, "id")))
-                            .then(|| {
-                                if sec.key.is_empty() {
-                                    None
-                                } else {
-                                    Some(sec.key.clone())
-                                }
-                            })
-                    })
-                });
-                if let Some(home) = home {
-                    self.order_resolve_partitioned(
-                        ui,
-                        "showroom:library",
-                        &local_cards,
-                        &local_blocks,
-                        &home,
-                    );
-                }
+                self.order_resolve_partitioned(
+                    ui,
+                    "showroom:library",
+                    local_cards,
+                    local_blocks,
+                    local_placeholders,
+                    seat,
+                );
                 // Blank click clears the selection (the
                 // shared wall model).
                 if seam_located {
@@ -802,10 +860,14 @@ impl App {
         // beside the folder press (the personal-seat list
         // showroom:library, S8) -- one long press, the
         // drop resolves by where the pointer stands: the
-        // sidebar tree files, the wall reseats within the
-        // card's folder section. The batch stays inside
-        // the pressed card's folder section, the #20
-        // index press's partition discipline.
+        // sidebar tree files, the wall refiles and seats
+        // at the seam, across folder sections (the #20
+        // caliber, 2026-12-24). The batch is the whole
+        // effective selection in seat order, spanning
+        // folders included: a cross-group landing
+        // refiles every member into the target section
+        // in that relative order, so no same-folder
+        // prefilter narrows it here.
         if matches!(self.showroom.zone.as_str(), "all" | "library")
             && self.showroom.order_press.is_none()
         {
@@ -813,14 +875,10 @@ impl App {
                 let (list, order) = if self.showroom.zone == "all" {
                     ("showroom:all".to_string(), self.sr_wall_order())
                 } else {
-                    let folder = self.library_folder_of(&lid);
-                    let order: Vec<String> = self
-                        .local_showroom
-                        .iter()
-                        .filter(|x| self.library_folder_of(&s(x, "id")) == folder)
-                        .map(|x| s(x, "id"))
-                        .collect();
-                    ("showroom:library".to_string(), order)
+                    (
+                        "showroom:library".to_string(),
+                        self.order_current("showroom:library"),
+                    )
                 };
                 let ids = dragged_set(&self.showroom.targets(), &order, &lid);
                 self.showroom.order_press = Some(DeckOrderPress::new(
