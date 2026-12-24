@@ -480,12 +480,22 @@
 
     #[test]
     fn toggle_unlock_releases_to_latest_keeping_the_anchor() {
-        let stored = entry("e1", "v1", "{\"mode\":\"locked\"}");
+        let mut stored = entry("e1", "v1", "{\"mode\":\"locked\"}");
+        // A custom page order authored on the old version
+        // must not ride onto the version follow-latest
+        // lands on (length mismatch refuses the commit).
+        stored["entry_json"] = json!(
+            "{\"entry_id\":\"e1\",\"module_id\":\"m1\",\"version_id\":\"v1\",\"page_order\":[1,0]}"
+        );
         let resolved = entry("e1", "v1", "{\"mode\":\"locked\"}");
         let row = canonical_toggled_entry(&stored, &resolved);
         assert_eq!(s(&row, "policy_json"), "{\"mode\":\"latest\"}");
         assert_eq!(s(&row, "version_id"), "v1", "unlock never moves the stored anchor");
         assert_eq!(canonical_entry_id(&row), "e1");
+        assert!(
+            !s(&row, "entry_json").contains("page_order"),
+            "unlock drops the old version's page order"
+        );
     }
 
     #[test]

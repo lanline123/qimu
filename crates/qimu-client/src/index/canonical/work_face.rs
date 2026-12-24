@@ -1275,9 +1275,21 @@ impl App {
                                     },
                                 );
                                 if is_latest {
+                                    // Show the version actually
+                                    // presented: follow-latest
+                                    // can land behind the
+                                    // module pin / presentation
+                                    // language, and a bare
+                                    // 保持最新 chip hid that
+                                    // (user report 2026-12-24).
+                                    let latest_label = if version_number.is_empty() {
+                                        tr("保持最新").to_string()
+                                    } else {
+                                        format!("{} v{}", tr("保持最新"), version_number)
+                                    };
                                     chip(
                                         ui,
-                                        tr("保持最新"),
+                                        &latest_label,
                                         palette_color(CHIP_GREEN_FG),
                                         CHIP_GREEN_BG,
                                     );

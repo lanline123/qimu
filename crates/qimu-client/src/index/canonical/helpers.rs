@@ -638,6 +638,21 @@ pub(in crate::index) fn canonical_toggled_entry(stored: &Value, resolved: &Value
         row["entry_json"] = json!(canonical_patch_payload_version(&s(stored, "entry_json"), &pinned));
     } else {
         row["policy_json"] = json!("{\"mode\":\"latest\"}");
+        // The custom page order names the OLD version's
+        // language group. Releasing to follow-latest can
+        // land on a version with a different page count:
+        // carrying the order over either fails core
+        // validation (length mismatch, whole commit
+        // refused — user report 2026-12-24: clicking
+        // 保持最新 changed nothing) or silently reorders
+        // the new version's tiles. Drop it, mirroring
+        // ChangeVersion.
+        let mut payload: Value =
+            serde_json::from_str(&s(stored, "entry_json")).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("page_order");
+        }
+        row["entry_json"] = json!(payload.to_string());
     }
     row
 }

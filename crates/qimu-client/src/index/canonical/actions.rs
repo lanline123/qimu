@@ -560,7 +560,103 @@ impl App {
         let pairs = canonical_pair_entries(&stored, &resolved);
         let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
         rows[i] = canonical_toggled_entry(&pairs[i].0, &pairs[i].1);
+        // Releasing to follow-latest must PRESENT the
+        // newest formal version (user report 2026-12-24:
+        // clicking 保持最新 left the thumbnail and the
+        // quick strip's current frame on the old version).
+        // Follow-latest resolution stands behind the
+        // module's in-use pin and the presentation
+        // language, so a pin on an older version — or a
+        // newest formal carrying no group in the
+        // presentation language — resolves straight back
+        // to the old version and the click looks dead.
+        // Mirror ChangeVersion's landing rule (2026-12-22,
+        // same symptom): when latest would not present
+        // the newest formal, lock onto it instead and say
+        // why, so cover, tiles and current frame move to
+        // the newest version in the same commit.
+        let mut blocked_note: Option<String> = None;
+        if !entry_policy_is_latest(&s(&stored[i], "policy_json")) {
+            let module_id = canonical_entry_module_id(&stored[i]);
+            let detail = self
+                .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                .ok();
+            let versions = detail
+                .as_ref()
+                .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            if let Some(latest) = canonical_latest_formal(&versions) {
+                let pinned = detail
+                    .as_ref()
+                    .and_then(|d| d.get("module"))
+                    .and_then(|m| m.get("pinned_in_use_version_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                let pin_blocks = pinned.as_deref().is_some_and(|p| p != latest);
+                let lang = self.pref_lang();
+                let lang_blocks = !lang.is_empty() && {
+                    let pages = self
+                        .call_work(
+                            "GET",
+                            &format!("/v1/module-versions/{latest}/pages?language={lang}"),
+                            None,
+                        )
+                        .ok();
+                    pages
+                        .as_ref()
+                        .map(|p| s(p, "language"))
+                        .is_some_and(|landed| {
+                            !landed.is_empty()
+                                && landed.to_ascii_lowercase() != lang.to_ascii_lowercase()
+                        })
+                };
+                // Locking onto the newest formal needs its
+                // fixed slot free; a sibling already pinning
+                // it would refuse the whole commit, so keep
+                // follow-latest then (the sibling already
+                // presents that version on this index).
+                let sibling_pins_latest = stored.iter().enumerate().any(|(j, e)| {
+                    j != i
+                        && canonical_entry_module_id(e) == module_id
+                        && !entry_policy_is_latest(&s(e, "policy_json"))
+                        && s(e, "version_id") == latest
+                });
+                if (pin_blocks || lang_blocks) && !sibling_pins_latest {
+                    let latest_number = versions
+                        .iter()
+                        .find(|v| s(v, "id") == latest)
+                        .map(|v| s(v, "number"))
+                        .unwrap_or_default();
+                    rows[i]["version_id"] = json!(latest);
+                    rows[i]["policy_json"] = json!("{\"mode\":\"locked\"}");
+                    let mut payload: Value = serde_json::from_str(
+                        &canonical_patch_payload_version(
+                            &s(&rows[i], "entry_json"),
+                            &latest,
+                        ),
+                    )
+                    .unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("page_order");
+                    }
+                    rows[i]["entry_json"] = json!(payload.to_string());
+                    blocked_note = Some(if pin_blocks {
+                        format!(
+                            "已切换到最新版 v{latest_number} 并锁定：模块在用版本钉在旧版，保持最新会被钉版挡住；到模块版本管理取消在用钉版后可再点保持最新"
+                        )
+                    } else {
+                        format!(
+                            "已切换到最新版 v{latest_number} 并锁定：最新版没有当前语言组，保持最新会落回旧版"
+                        )
+                    });
+                }
+            }
+        }
         if self.canonical_commit_entries(&index_id, rows, "切换条目策略") {
+            if let Some(note) = blocked_note {
+                self.say(&note);
+            }
             let branch = self.index.canonical_branch.clone();
             let after = self.canonical_stored_entries_on(&index_id, &branch);
             self.canonical_record_entry_history(vec![(
