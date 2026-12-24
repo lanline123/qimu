@@ -84,22 +84,13 @@ impl App {
                     }
                     Ok(Some(tr("已恢复保持最新").to_string()))
                 }
-                CanonicalAct::Formalize {
-                    version_id,
-                    increment,
-                } => {
-                    let resp = self
-                        .call_work(
-                            "POST",
-                            &format!("/v1/module-versions/{version_id}/formalize"),
-                            Some(json!({ "increment": increment })),
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let number = resp
-                        .get("version")
-                        .map(|v| s(v, "number"))
-                        .unwrap_or_default();
-                    Ok(Some(format!("{} v{number}", tr("已转正为"))))
+                CanonicalAct::EditNumber { version_id, expected, edit } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/number"),
+                        Some(json!({ "module": unit_id, "expected": expected, "edit": edit })),
+                    ).map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已更新版本号").to_string()))
                 }
                 CanonicalAct::Republish { version_id, number } => {
                     let resp = self

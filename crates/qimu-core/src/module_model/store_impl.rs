@@ -78,6 +78,17 @@ impl crate::store::Store {
         formalize_version(&mut self.conn, version_id, increment).map_err(|e| e.to_string())
     }
 
+    pub fn edit_module_number(&mut self, module: &str, id: &str, expected: &NumberOrder, edit: &NumberEdit) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        paste_module::guard_cached_target(&tx, module).map_err(|e| e.to_string())?;
+        let versions = list_versions(&tx, module).map_err(|e| e.to_string())?;
+        if !versions.iter().any(|v| v.id == id) || numbering::labels(&versions) != *expected {
+            return Err("版本列表已变化，请刷新后重试".into());
+        }
+        numbering::revise(&tx, module, id, expected, edit).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub fn reorder_module_versions(
         &mut self,
         module_id: &str,
@@ -975,6 +986,15 @@ impl crate::store::Store {
             return Err(crate::store_org_cache::ORG_CACHE_READONLY.to_string());
         }
         paste_cut_module(&mut self.conn, request).map_err(|e| e.to_string())
+    }
+
+    pub fn module_merge_preview(&self, source: &str, target: &str) -> Result<serde_json::Value, String> {
+        let (before, after) = numbering::merge_plan(&self.conn, target, source).map_err(|e| e.to_string())?;
+        let incoming: std::collections::HashSet<_> = self.list_module_versions(source)?
+            .into_iter().map(|v| v.id).collect();
+        Ok(serde_json::Value::Array(before.into_iter().zip(after).map(|((id, old), (_, new))| {
+            serde_json::json!({"id": id, "incoming": incoming.contains(&id), "old": old, "new": new})
+        }).collect()))
     }
 
     pub fn simple_bind_check(

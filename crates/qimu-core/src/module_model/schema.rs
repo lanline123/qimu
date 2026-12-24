@@ -168,6 +168,14 @@ fn install_transaction(conn: &Connection, migrate: bool) -> rusqlite::Result<()>
             CHECK((kind='draft' AND number IS NULL) OR
                   (kind='formal' AND number IS NOT NULL AND length(number)>0))
          );
+         CREATE TABLE IF NOT EXISTS module_number_edits (
+            version_id TEXT PRIMARY KEY REFERENCES module_versions(id) ON DELETE CASCADE,
+            edited_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS module_number_undo (
+            module_id TEXT PRIMARY KEY REFERENCES modules(id) ON DELETE CASCADE,
+            snapshot TEXT NOT NULL
+         );
          CREATE INDEX IF NOT EXISTS module_versions_formal_number
              ON module_versions(module_id, number) WHERE kind='formal';
          CREATE INDEX IF NOT EXISTS module_versions_module

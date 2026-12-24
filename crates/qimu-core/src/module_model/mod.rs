@@ -36,6 +36,8 @@ mod index_read;
 mod page_order;
 pub use page_order::*;
 mod formalize;
+mod numbering;
+pub use numbering::{NumberOrder, NumberEdit, plan_number_edit};
 mod trash;
 mod publish_strategy;
 mod smart_confirm;

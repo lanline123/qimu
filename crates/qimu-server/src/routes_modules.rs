@@ -125,6 +125,7 @@ pub(crate) struct ModuleVersionMergeReq {
 
 #[derive(Deserialize)]
 pub(crate) struct ModuleMergeReq {
+    preview: Option<Value>,
     source_module_id: String,
     target_module_id: String,
 }
@@ -1434,8 +1435,13 @@ pub(crate) async fn merge_modules_v2(
     // required, mirroring the version merge's per-module checks.
     module_for_access(&st, &user, &req.source_module_id, "publish")?;
     module_for_access(&st, &user, &req.target_module_id, "publish")?;
-    let outcome = st.store.lock().unwrap()
-        .merge_module(&qimu_core::module_model::ModuleMergeRequest {
+    let mut store = st.store.lock().unwrap();
+    if let Some(expected) = req.preview {
+        if store.module_merge_preview(&req.source_module_id, &req.target_module_id).map_err(bad)? != expected {
+            return Err(bad("版本列表已变化，请重新确认合并"));
+        }
+    }
+    let outcome = store.merge_module(&qimu_core::module_model::ModuleMergeRequest {
             source_module_id: req.source_module_id,
             target_module_id: req.target_module_id,
         })
@@ -3130,4 +3136,46 @@ mod import_route_tests {
         ));
         build_zip(&parts)
     }
+}
+
+pub(crate) async fn edit_version_number(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(version_id): Path<String>,
+    Json(req): Json<Value>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let module = req["module"].as_str().ok_or_else(|| bad("缺少模块"))?;
+    module_for_access(&st, &user, module, "publish")?;
+    let expected = serde_json::from_value(req["expected"].clone()).map_err(|_| bad("缺少版本列表"))?;
+    let edit = serde_json::from_value(req["edit"].clone()).map_err(|_| bad("无效的版本修订"))?;
+    st.store.lock().unwrap().edit_module_number(module, &version_id, &expected, &edit).map_err(bad)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub(crate) async fn preview_module_merge(
+    State(st): State<St>, headers: HeaderMap, Json(req): Json<ModuleMergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let source = &req.source_module_id;
+    let target = &req.target_module_id;
+    module_for_access(&st, &user, source, "publish")?;
+    module_for_access(&st, &user, target, "publish")?;
+    let store = st.store.lock().unwrap();
+    let probe = store.simple_bind_check(source, target).map_err(bad)?;
+    let preview = store.module_merge_preview(source, target).map_err(bad)?;
+    Ok(Json(json!({"probe": probe, "preview": preview})))
+}
+
+pub(crate) async fn simple_bind_modules(
+    State(st): State<St>, headers: HeaderMap, Json(req): Json<ModuleMergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &req.source_module_id, "publish")?;
+    module_for_access(&st, &user, &req.target_module_id, "publish")?;
+    let outcome = st.store.lock().unwrap().merge_module_simple_bind(
+        &qimu_core::module_model::ModuleMergeRequest {
+            source_module_id: req.source_module_id, target_module_id: req.target_module_id,
+        }).map_err(bad)?;
+    Ok(Json(json!({"outcome": outcome})))
 }

@@ -2,12 +2,8 @@
 
 use super::*;
 
-/// Return all active versions for a module, with drafts and formal
-/// versions kept together as peers. Consumed versions and versions in
-/// the recycle bin are not active stock and are excluded (the bin has
-/// its own listing, `list_trashed_versions`). Formal versions sort by
-/// their creation time only for presentation; callers must not infer
-/// merge-subject identity from this order.
+/// Keep draft slots and sort the formal subsequence numerically, including
+/// legacy libraries and exact-number arrivals from imports and restores.
 pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec<ModuleVersion>> {
     let mut stmt = conn.prepare(
         "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position,t.trashed_ms,v.name
@@ -31,7 +27,14 @@ pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec
             name: r.get(7)?,
         })
     })?;
-    rows.collect()
+    let mut versions = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut formal = versions.iter().filter(|v| v.kind == VersionKind::Formal).cloned().collect::<Vec<_>>();
+    formal.sort_by_cached_key(|v| std::cmp::Reverse(v.number.as_deref().and_then(SemVer::parse_lenient)));
+    for (slot, mut card) in versions.iter_mut().filter(|v| v.kind == VersionKind::Formal).zip(formal) {
+        card.position = slot.position;
+        *slot = card;
+    }
+    Ok(versions)
 }
 
 /// Compute the next module-wide number using the established X.Y.Z bump rules.
@@ -71,6 +74,7 @@ pub fn formalize_version(conn: &mut Connection, version_id: &str, increment: Inc
     let latest_before = latest_active_formal_version(&tx, &current.module_id)?
         .map(|v| v.id);
     tx.execute("UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1", params![version_id, number])?;
+    numbering::stamp(&tx, version_id)?;
     // Update-effect ledger (line C): if this landing moved
     // the effective latest, the showrooms / products
     // following the module at latest were auto-updated by
@@ -166,6 +170,7 @@ pub fn formalize_version_with_number(
         "UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1",
         params![version_id, number],
     )?;
+    numbering::stamp(conn, version_id)?;
     // Update-effect ledger (line C): a landing under an
     // exact number only auto-updates followers when that
     // number actually becomes the effective latest.
@@ -217,6 +222,7 @@ pub fn formalize_version_in_tx(
         "UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1",
         params![version_id, number],
     )?;
+    numbering::stamp(conn, version_id)?;
     // Update-effect ledger (line C), in the caller's
     // transaction like the landing itself.
     record_auto_update_if_latest_moved(
@@ -274,25 +280,12 @@ pub fn reorder_versions(conn: &mut Connection, module_id: &str, moved_version_id
         }
         (VersionKind::Formal, true, None) => return Err(rusqlite::Error::InvalidParameterName("moving a formal version requires a renumber increment (patch, minor or major)".into())),
         (VersionKind::Formal, true, Some(inc)) => {
-            let number = next_module_number(&tx, module_id, inc)?;
-            let latest_before = latest_active_formal_version(&tx, module_id)?
-                .map(|v| v.id);
-            tx.execute("UPDATE module_versions SET number=?2 WHERE id=?1", params![moved_version_id, number])?;
-            // Update-effect ledger (line C): a renumber that
-            // moves the effective latest onto the moved
-            // version auto-updates its followers the same
-            // way a fresh formalize does.
-            record_auto_update_if_latest_moved(
-                &tx,
-                module_id,
-                moved_version_id,
-                latest_before.as_deref(),
-            )?;
+            paste_module::guard_cached_target(&tx, module_id)?;
+            numbering::revise(&tx, module_id, moved_version_id, &numbering::labels(&versions),
+                &NumberEdit::Place { slot: new_index, increment: inc, number: None })?;
         }
     }
-    if did_move {
-        let offset = versions.len() as i64 + 1;
-        tx.execute("UPDATE module_versions SET position=position+?2 WHERE module_id=?1", params![module_id, offset])?;
+    if did_move && moved.kind == VersionKind::Draft {
         for (position, id) in ordered_version_ids.iter().enumerate() {
             tx.execute("UPDATE module_versions SET position=?2 WHERE id=?1 AND module_id=?3", params![id, position as i64, module_id])?;
         }

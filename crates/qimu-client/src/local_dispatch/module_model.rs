@@ -77,6 +77,17 @@ pub(super) fn dispatch(
             ("POST", ["v1", "module-versions", version_id, "cache-draft"]) => post_module_versions_by_version_id_cache_draft(local, version_id),
             ("GET", ["v1", "module-versions", version_id, "org-cache"]) => get_module_versions_by_version_id_org_cache(local, version_id),
             ("POST", ["v1", "module-versions", version_id, "formalize"]) => post_module_versions_by_version_id_formalize(local, body, version_id),
+            ("POST", ["v1", "module-versions", version_id, "number"]) => {
+                let mut store = local.store.lock().unwrap();
+                if store.get_module_version(version_id)?.is_none() {
+                    return Err(UNHANDLED.to_string());
+                }
+                let module = body["module"].as_str().ok_or("缺少模块")?;
+                let expected = serde_json::from_value(body["expected"].clone()).map_err(|e| e.to_string())?;
+                let edit = serde_json::from_value(body["edit"].clone()).map_err(|e| e.to_string())?;
+                store.edit_module_number(module, version_id, &expected, &edit)?;
+                Ok(json!({"ok": true}))
+            }
             ("POST", ["v1", "module-versions", version_id, "republish"]) => post_module_versions_by_version_id_republish(local, body, version_id),
             ("GET", ["v1", "modules", module_id, "import-stats"]) => get_modules_by_module_id_import_stats(local, module_id),
             ("DELETE", ["v1", "module-versions", version_id]) => delete_module_versions_by_version_id(local, version_id),
@@ -1413,6 +1424,11 @@ fn post_modules_merge(local: &LocalStore, body: &Value) -> Result<Value, String>
     let req: ModuleMergeRequest = serde_json::from_value(body.clone())
         .map_err(|e| format!("模块合并请求无效：{e}"))?;
     let mut store = local.store.lock().unwrap();
+    if let Some(expected) = body.get("preview").filter(|v| !v.is_null()) {
+        if store.module_merge_preview(&req.source_module_id, &req.target_module_id)? != *expected {
+            return Err("版本列表已变化，请重新确认合并".into());
+        }
+    }
     let outcome = store.merge_module(&req)?;
     Ok(json!({ "outcome": outcome }))
 }
@@ -1427,7 +1443,8 @@ fn post_modules_simple_bind_check(local: &LocalStore, body: &Value) -> Result<Va
     let store = local.store.lock().unwrap();
     let probe =
         store.simple_bind_check(&req.source_module_id, &req.target_module_id)?;
-    Ok(json!({ "probe": probe }))
+    let preview = store.module_merge_preview(&req.source_module_id, &req.target_module_id)?;
+    Ok(json!({ "probe": probe, "preview": preview }))
 }
 
 fn post_modules_merge_simple_bind(local: &LocalStore, body: &Value) -> Result<Value, String> {

@@ -259,9 +259,10 @@ pub(crate) enum CanonicalAct {
     /// the automatic mode and the face's selection follows
     /// the derived in-use version.
     ClearInUsePin,
-    Formalize {
+    EditNumber {
         version_id: String,
-        increment: &'static str,
+        expected: qimu_core::module_model::NumberOrder,
+        edit: qimu_core::module_model::NumberEdit,
     },
     /// Republish a historical formal version as a new
     /// formal version under the chosen number (ruling
@@ -700,14 +701,8 @@ pub(crate) struct CanonicalUnit {
     /// when the pointer releases. Session-transient — a
     /// snapshot reload drops it with the gesture.
     pub version_drag: Option<CanonCardDrag>,
-    /// A formal version's drag-reorder awaiting its
-    /// renumber tier (tail line A): (version_id, the full
-    /// new wall order the seam drop computed). Moving a
-    /// formal version renumbers it (move != merge), so the
-    /// seam drop arms this pick -- the menu's 上移/下移
-    /// three tiers in modal form -- and only the pick
-    /// fires MoveVersion. A draft's seam drop needs no
-    /// tier and lands directly.
+    /// One modal for draft promotion, formal moves, rename and undo.
+    pub number_prompt: Option<(String, qimu_core::module_model::NumberEdit)>,
     pub version_move_pick: Option<(String, Vec<String>)>,
     /// The page card being dragged (line VB), as its
     /// press record (line WK) — the page twin of
@@ -792,6 +787,7 @@ impl CanonicalUnit {
             republish_prompt: None,
             edit_scope_pick: None,
             version_drag: None,
+            number_prompt: None,
             version_move_pick: None,
             page_drag: None,
             selected_refs: Vec::new(),

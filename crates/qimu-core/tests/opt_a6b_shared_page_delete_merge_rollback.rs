@@ -814,6 +814,18 @@ fn opt_a6b_module_merge_preserves_transferred_versions_and_leaves_every_shared_r
     reference(&mut store, &target_formal, "zh", &shared.id);
     let target_own = content_page(&mut store, &target_formal, "zh", "目标独有页");
 
+    // Make the revision timeline deterministic even on low resolution clocks.
+    let db = Connection::open(root.join("qimu.db")).unwrap();
+    db.execute("UPDATE module_number_edits SET edited_ms=1 WHERE version_id=?1", [&source_formal]).unwrap();
+    db.execute("UPDATE module_versions SET created_ms=2 WHERE id=?1", [&source_draft]).unwrap();
+    db.execute("UPDATE module_number_edits SET edited_ms=3 WHERE version_id=?1", [&target_formal]).unwrap();
+    drop(db);
+    let preview = store.module_merge_preview(&source.id, &target.id).unwrap();
+    assert_eq!(preview[0]["id"], target_formal);
+    assert_eq!(preview[0]["new"], "1.0.1");
+    assert_eq!(preview[1]["id"], source_draft);
+    assert_eq!(preview[2]["id"], source_formal);
+
     let source_formal_before = group_shape(&store, &source_formal, "zh");
     let source_draft_zh_before = group_shape(&store, &source_draft, "zh");
     let source_draft_en_before = group_shape(&store, &source_draft, "en");
@@ -839,15 +851,14 @@ fn opt_a6b_module_merge_preserves_transferred_versions_and_leaves_every_shared_r
     // versions now belong to the target with kind and
     // identity unchanged (ruling 2026-12-20: a module
     // merge preserves formal versions). Both modules
-    // owned the same formal number, so the incoming
-    // formal alone renumbers by one patch step; the
+    // owned the same formal number, so the more recent
+    // target formal advances by one patch step. The
     // draft stays a numberless draft.
     assert_eq!(store.get_module_record(&source.id).unwrap(), None);
     let moved_formal = store.get_module_version(&source_formal).unwrap().unwrap();
     assert_eq!(moved_formal.module_id, target.id);
     assert_eq!(moved_formal.kind, VersionKind::Formal);
-    assert_eq!(moved_formal.number.as_deref(), Some("1.0.1"));
-    assert_ne!(source_number, "1.0.1", "the collision renumbered the incoming formal");
+    assert_eq!(moved_formal.number.as_deref(), Some(source_number.as_str()));
     let moved_draft = store.get_module_version(&source_draft).unwrap().unwrap();
     assert_eq!(moved_draft.module_id, target.id);
     assert_eq!(moved_draft.kind, VersionKind::Draft);
@@ -860,21 +871,21 @@ fn opt_a6b_module_merge_preserves_transferred_versions_and_leaves_every_shared_r
         .collect();
     assert_eq!(
         target_versions,
-        vec![target_formal.clone(), source_formal.clone(), source_draft.clone()]
+        vec![target_formal.clone(), source_draft.clone(), source_formal.clone()]
     );
 
     // What must not change: every group of every version —
     // transferred and native alike — placement for
     // placement, and the shared entity with its content.
-    // The target's own formal version keeps kind, number
-    // and pages; only the colliding incoming number moved.
+    // The target's formal version keeps its kind and pages.
     assert_eq!(group_shape(&store, &source_formal, "zh"), source_formal_before);
     assert_eq!(group_shape(&store, &source_draft, "zh"), source_draft_zh_before);
     assert_eq!(group_shape(&store, &source_draft, "en"), source_draft_en_before);
     assert_eq!(group_shape(&store, &target_formal, "zh"), target_before);
     let target_version = store.get_module_version(&target_formal).unwrap().unwrap();
     assert_eq!(target_version.kind, VersionKind::Formal);
-    assert_eq!(target_version.number.as_deref(), Some(target_number.as_str()));
+    assert_eq!(target_number, "1.0.0");
+    assert_eq!(target_version.number.as_deref(), Some("1.0.1"));
     assert_eq!(entity_rows(&root, &shared.id), 1);
     assert_eq!(content_record_rows(&root, &shared.id), 1);
     assert_eq!(entity_state(&root, &shared.id), entity_before);
@@ -882,6 +893,40 @@ fn opt_a6b_module_merge_preserves_transferred_versions_and_leaves_every_shared_r
     assert_eq!(entity_rows(&root, &target_own.id), 1);
     assert_eq!(store.collect_orphaned_module_pages().unwrap(), 0);
 
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn version_wall_promotes_in_place_rejects_stale_preview_and_undoes_the_cascade() {
+    use qimu_core::module_model::{plan_number_edit, NumberEdit, NumberOrder};
+    let root = temp_root("wall-number-edit");
+    let mut store = Store::open(&root).unwrap();
+    let module = store.create_module_record("改号", "").unwrap().id;
+    let (a, _) = formal(&mut store, &module);
+    let (b, _) = formal(&mut store, &module);
+    let (c, _) = formal(&mut store, &module);
+    let d = draft(&mut store, &module);
+    let order = vec![c.clone(), b.clone(), d.clone(), a.clone()];
+    store.reorder_module_versions(&module, &d, &order, None).unwrap();
+    let read = |store: &Store| -> NumberOrder {
+        store.list_module_versions(&module).unwrap().into_iter()
+            .map(|v| (v.id, v.number)).collect()
+    };
+    let before = read(&store);
+    let edit = NumberEdit::Place { slot: 2, increment: Increment::Patch, number: None };
+    let expected = plan_number_edit(&before, &d, &edit).unwrap();
+    store.edit_module_number(&module, &d, &before, &edit).unwrap();
+    assert_eq!(read(&store), expected);
+    assert_eq!(expected.iter().map(|r| r.1.as_deref().unwrap()).collect::<Vec<_>>(),
+        ["1.0.3", "1.0.2", "1.0.1", "1.0.0"]);
+    assert!(store.edit_module_number(&module, &d, &before, &edit).is_err());
+    assert_eq!(read(&store), expected);
+    drop(store);
+    let mut store = Store::open(&root).unwrap();
+    store.edit_module_number(&module, &d, &expected, &NumberEdit::Undo).unwrap();
+    assert_eq!(read(&store), before);
+    assert!(store.edit_module_number(&module, &d, &before, &NumberEdit::Undo).is_err());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

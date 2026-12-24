@@ -929,7 +929,7 @@
         assert!(get_module(&conn,"mod-b").unwrap().is_none());
         assert!(get_module(&conn,"mod-a").unwrap().is_some());
 
-        for (id, number) in [("b-100",Some("1.0.0")),("b-150",Some("1.5.0")),
+        for (id, number) in [("b-100",Some("2.0.1")),("b-150",Some("2.0.2")),
                              ("b-draft",None),("b-110",Some("1.1.0"))] {
             let version = get_version(&conn, id).unwrap().unwrap();
             assert_eq!(version.module_id,"mod-a", "{id} must belong to the target module");
@@ -942,12 +942,11 @@
         assert_eq!(list_pages(&conn,"b-100","zh").unwrap().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["page-b100"]);
         assert_eq!(list_pages(&conn,"b-150","zh").unwrap().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["page-b150","page-b110"]);
 
-        // A is completely untouched: its formal version, its number and
-        // its follow-latest target are exactly as before.
+        // The oldest number survives. Latest follows the most recent formal.
         let a_formal = get_version(&conn,"a-formal").unwrap().unwrap();
         assert_eq!(a_formal.kind, VersionKind::Formal);
         assert_eq!(a_formal.number.as_deref(), Some("2.0.0"));
-        assert_eq!(latest_active_formal_version(&conn,"mod-a").unwrap().unwrap().id,"a-formal");
+        assert_eq!(latest_active_formal_version(&conn,"mod-a").unwrap().unwrap().id,"b-150");
         let listed = list_versions(&conn,"mod-a").unwrap();
         assert!(listed.iter().any(|v| v.id=="a-formal"&&v.kind == VersionKind::Formal));
         for id in ["b-100","b-150"] {
@@ -1383,7 +1382,7 @@
         assert_eq!(payload["module_id"],"mod-a");
         assert_eq!(payload["version_id"],"b-150");
         let resolved = read_index_entries_resolved(&conn, &head).unwrap();
-        assert_eq!(resolved[0].version_id,"a-formal");
+        assert_eq!(resolved[0].version_id,"b-150");
     }
 
     #[test]
@@ -1473,7 +1472,7 @@
     }
 
     #[test]
-    fn module_merge_reserves_free_formal_numbers_before_resolving_collisions() {
+    fn module_merge_cascades_in_edit_time_order() {
         let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)", []).unwrap();
         insert_formal_version(&conn,"mod-a","a-100","1.0.0",1,0);
@@ -1482,7 +1481,7 @@
         merge_modules(&mut conn, &ModuleMergeRequest {
             source_module_id:"mod-b".into(), target_module_id:"mod-a".into()
         }).unwrap();
-        for (id, number) in [("a-100","1.0.0"),("b-101","1.0.1"),("b-100","1.0.2")] {
+        for (id, number) in [("a-100","1.0.0"),("b-101","1.0.2"),("b-100","1.0.1")] {
             let version = get_version(&conn,id).unwrap().unwrap();
             assert_eq!(version.kind, VersionKind::Formal);
             assert_eq!(version.number.as_deref(), Some(number));
@@ -1533,14 +1532,14 @@
         let d2 = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
         let formal2 = formalize_version(&mut conn, &d2.id, Increment::Patch).unwrap();
         let before_id = formal1.id.clone();
-        let order = vec![formal2.id.clone(), formal1.id.clone()];
+        let order = vec![formal1.id.clone(), formal2.id.clone()];
         let moved = reorder_versions(&mut conn,"m", &formal1.id, &order, Some(Increment::Minor)).unwrap();
         assert_eq!(moved.id, before_id,"moving a formal version must preserve its internal ID");
         assert_eq!(moved.number.as_deref(), Some("1.1.0"));
         let listed = list_versions(&conn,"m").unwrap();
-        assert_eq!(listed.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), vec![formal2.id.as_str(), formal1.id.as_str()]);
+        assert_eq!(listed.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), vec![formal1.id.as_str(), formal2.id.as_str()]);
         let draft = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
-        let draft_order = vec![draft.id.clone(), formal2.id.clone(), formal1.id.clone()];
+        let draft_order = vec![draft.id.clone(), formal1.id.clone(), formal2.id.clone()];
         let moved_draft = reorder_versions(&mut conn,"m", &draft.id, &draft_order, None).unwrap();
         assert_eq!(moved_draft.kind, VersionKind::Draft);
         assert_eq!(moved_draft.number, None);
@@ -1551,7 +1550,7 @@
         // whole, order and number untouched (no
         // placement-only keep-number shuffle).
         let before = list_versions(&conn,"m").unwrap();
-        let formal_order = vec![draft.id.clone(), formal1.id.clone(), formal2.id.clone()];
+        let formal_order = vec![draft.id.clone(), formal2.id.clone(), formal1.id.clone()];
         assert!(reorder_versions(&mut conn,"m", &formal2.id, &formal_order, None).is_err());
         let after = list_versions(&conn,"m").unwrap();
         assert_eq!(
@@ -3559,7 +3558,7 @@
         ]).unwrap();
         // A formal move renumbers the version but keeps its stable ID.
         let moved = reorder_versions(&mut conn, "m", "vx",
-            &["vy".to_string(), "vx".to_string()], Some(Increment::Patch)).unwrap();
+            &["vx".to_string(), "vy".to_string()], Some(Increment::Patch)).unwrap();
         assert_eq!(moved.id, "vx");
         assert_ne!(moved.number.as_deref(), Some("1.0.0"));
         let resolved = read_index_entries_resolved(&conn, &commit).unwrap();
@@ -4364,7 +4363,7 @@
         ]).unwrap();
         set_index_pins(&mut conn, &index_id, &commit, &[]).unwrap();
         let moved = reorder_versions(&mut conn, "m", "vx",
-            &["vy".to_string(), "vx".to_string()], Some(Increment::Patch)).unwrap();
+            &["vx".to_string(), "vy".to_string()], Some(Increment::Patch)).unwrap();
         assert_eq!(moved.id, "vx");
         assert_ne!(moved.number.as_deref(), Some("1.0.0"));
         let pinned = read_index_pins_resolved_for_language(&conn, &index_id, Some("zh"), &[]).unwrap();

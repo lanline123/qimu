@@ -237,91 +237,20 @@ pub(super) fn module_reference_map(
     ids.into_iter().map(|id| Ok((id.clone(), resolve_version_id(tx, &id)?))).collect()
 }
 
-/// Move formal and draft identities intact. Keep the target's existing
-/// labels and reserve every free source label before assigning collision
-/// suffixes, so one collision cannot renumber an unrelated incoming card.
+/// Plan both active sets together before transferring ownership. Inactive
+/// versions retain their historical numbers and never participate in a cascade.
 pub(super) fn move_module_versions(
     tx: &Connection,
     source: &str,
     target: &str,
 ) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = tx.prepare(
-        "SELECT id,number FROM module_versions WHERE module_id=?1 ORDER BY position,created_ms,id",
-    )?;
-    let versions = stmt.query_map([source], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-    })?.collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    let key = |value: &str| SemVer::parse_lenient(value)
-        .map(|number| number.to_string()).unwrap_or_else(|| value.to_owned());
-    let mut used: std::collections::HashSet<String> =
-        list_versions(tx, target)?.iter().filter_map(|v| v.number.as_deref())
-            .map(key).collect();
-    let mut numbers = Vec::with_capacity(versions.len());
-    let mut collisions = Vec::new();
-    let active: std::collections::HashSet<String> = list_versions(tx, source)?
-        .into_iter().map(|v| v.id).collect();
-    for (i, (id, number)) in versions.iter().enumerate() {
-        if !active.contains(id) {
-            // Hidden (trashed/consumed) versions keep their
-            // historical number verbatim (D10): the update
-            // trigger exempts hidden rows, and a later restore
-            // applies the standing renumber-on-collision rule.
-            numbers.push(number.clone());
-            continue;
-        }
-        if let Some(value) = number.as_deref() {
-            if !used.insert(key(value)) {
-                collisions.push((i, value));
-            }
-        }
-        numbers.push(number.clone());
-    }
-    for (i, number) in collisions {
-        let mut next = SemVer::parse_lenient(number).unwrap_or(SemVer::new(1, 0, 0));
-        loop {
-            next.patch = next.patch.checked_add(1)
-                .ok_or_else(|| invalid("正式版版本号已达上限，请先调整冲突版本号"))?;
-            let label = next.to_string();
-            if used.insert(label.clone()) {
-                numbers[i] = Some(label);
-                break;
-            }
-        }
-    }
-
-    let position_base: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(position)+1,0) FROM module_versions WHERE module_id=?1",
-        [target], |r| r.get(0),
-    )?;
-    for (offset, ((id, _), number)) in versions.iter().zip(&numbers).enumerate() {
-        tx.execute("UPDATE module_versions SET module_id=?2,number=?3,position=?4 WHERE id=?1",
-            params![id, target, number, position_base + offset as i64])?;
-    }
-    Ok(versions.into_iter().map(|(id, _)| id).collect())
+    let mut stmt = tx.prepare("SELECT id FROM module_versions WHERE module_id=?1 ORDER BY position,created_ms,id")?;
+    let ids = stmt.query_map([source], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    numbering::merge_order(tx, target, source)?;
+    tx.execute("UPDATE module_versions SET module_id=?2 WHERE module_id=?1", params![source, target])?;
+    Ok(ids)
 }
 
-fn date_order(existing: &[ModuleVersion], incoming: &[ModuleVersion]) -> Vec<String> {
-    let descending = existing.first().zip(existing.last())
-        .is_some_and(|(first, last)| first.created_ms > last.created_ms);
-    let mut order: Vec<_> = existing.iter().map(|v| (v.id.clone(), v.created_ms)).collect();
-    let mut incoming: Vec<_> = incoming.iter().collect();
-    incoming.sort_by(|a, b| {
-        if descending { b.created_ms.cmp(&a.created_ms) } else { a.created_ms.cmp(&b.created_ms) }
-    });
-    // Never reorder target cards the user has already arranged.
-    for version in incoming {
-        let at = order.iter().position(|(_, date)| {
-            if descending { *date < version.created_ms } else { *date > version.created_ms }
-        }).unwrap_or(order.len());
-        order.insert(at, (version.id.clone(), version.created_ms));
-    }
-    order.into_iter().map(|(id, _)| id).collect()
-}
-
-/// A single source can supply missing language groups to one explicitly chosen
-/// version. All other cases keep independent versions using the gap or original dates.
 pub fn paste_cut_module(
     conn: &mut Connection,
     request: &ModulePasteRequest,
@@ -387,24 +316,16 @@ pub fn paste_cut_module(
     tx.execute("DELETE FROM modules WHERE id=?1", [source])?;
 
     let inserted: Vec<_> = if bound_version_id.is_some() { Vec::new() } else { source_versions };
-    if !inserted.is_empty() {
-        let order = if request.at_gap {
-            let mut order: Vec<_> = target_versions.iter().map(|v| v.id.clone()).collect();
-            let at = match request.before_version_id.as_ref() {
-                Some(before) => order.iter().position(|id| id == before)
-                    .ok_or_else(|| invalid("插入位置已变化，请重新选择"))?,
-                None => order.len(),
-            };
-            if order.get(at.wrapping_sub(1)) != request.after_version_id.as_ref() {
-                return Err(invalid("插入位置已变化，请重新选择"));
-            }
-            order.splice(at..at, inserted.iter().map(|v| v.id.clone()));
-            order
-        } else {
-            date_order(&target_versions, &inserted)
+    // A gap selects independent transfer instead of language binding.
+    // Validate the drop against the original wall, then keep the merged timeline.
+    if request.at_gap {
+        let at = match request.before_version_id.as_ref() {
+            Some(before) => target_versions.iter().position(|v| &v.id == before)
+                .ok_or_else(|| invalid("插入位置已变化，请重新选择"))?,
+            None => target_versions.len(),
         };
-        for (i, id) in order.iter().enumerate() {
-            tx.execute("UPDATE module_versions SET position=?2 WHERE id=?1", params![id, i as i64])?;
+        if target_versions.get(at.wrapping_sub(1)).map(|v| &v.id) != request.after_version_id.as_ref() {
+            return Err(invalid("插入位置已变化，请重新选择"));
         }
     }
     tx.commit()?;
@@ -497,8 +418,8 @@ mod tests {
         let outcome = paste_cut_module(&mut conn, &request(Some("t1"))).unwrap();
         assert!(outcome.bound_version_id.is_none());
         let versions = list_versions(&conn, "t").unwrap();
-        assert_eq!(versions.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["t1", "s1", "t2", "s2"]);
-        assert_eq!(versions[1].created_ms, 15);
+        assert_eq!(versions.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["s2", "t2", "s1", "t1"]);
+        assert_eq!(versions[2].created_ms, 15);
         assert_eq!(versions[1].kind, VersionKind::Formal);
         assert_lock(&conn, &index, &original, "s1");
         let head = get_index_branch_head(&conn, &index, "main").unwrap().unwrap();
@@ -516,14 +437,14 @@ mod tests {
             let mut req = request(if gap { None } else { Some("t1") });
             if gap {
                 req.at_gap = true;
-                req.after_version_id = Some("t1".into());
-                req.before_version_id = Some("t2".into());
+                req.after_version_id = Some("t2".into());
+                req.before_version_id = Some("t1".into());
             }
             let outcome = paste_cut_module(&mut conn, &req).unwrap();
             assert!(outcome.bound_version_id.is_none());
             assert_eq!(list_languages(&conn, "t1").unwrap().len(), 1);
             let order = list_versions(&conn, "t").unwrap().into_iter().map(|v| v.id).collect::<Vec<_>>();
-            assert_eq!(order, if gap { ["t1", "s1", "t2"] } else { ["t1", "t2", "s1"] });
+            assert_eq!(order, ["s1", "t2", "t1"]);
         }
     }
 

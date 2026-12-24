@@ -98,6 +98,7 @@ impl App {
             republish_prompt: None,
             edit_scope_pick: None,
             version_drag: None,
+            number_prompt: None,
             version_move_pick: None,
             page_drag: None,
             selected_refs: Vec::new(),

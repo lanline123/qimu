@@ -830,11 +830,10 @@ pub fn transfer_versions(
     };
     let merge = remaining.is_empty() || (original.iter().any(|v| v.kind == VersionKind::Formal)
         && !remaining.iter().any(|v| v.kind == VersionKind::Formal));
-    let mut incoming = ids.clone();
     if merge {
         super::paste_module::guard_cached_source(&tx, source)?;
         super::merge::dissolve_module_into_tx(&tx, source, target)?;
-        incoming.extend(remaining.iter().map(|v| v.id.clone()));
+        // Whole-module absorption has already placed all cards by revision time.
     } else {
         for id in ids {
             super::paste_module::guard_exact_departure(&tx, id)?;
@@ -848,11 +847,11 @@ pub fn transfer_versions(
             .map(|v| v.id).unwrap_or_else(|| remaining[0].id.clone());
         reanchor_index_branch_heads(&tx, &anchor, source, ids)?;
         super::paste_module::refresh_latest_pins(&tx, source)?;
-    }
-    order.splice(at..at, incoming);
-    for (position, id) in order.iter().enumerate() {
-        tx.execute("UPDATE module_versions SET position=?2 WHERE id=?1 AND module_id=?3",
-            params![id, position as i64, target])?;
+        order.splice(at..at, ids.iter().cloned());
+        for (position, id) in order.iter().enumerate() {
+            tx.execute("UPDATE module_versions SET position=?2 WHERE id=?1 AND module_id=?3",
+                params![id, position as i64, target])?;
+        }
     }
     refresh_in_use_pin_tx(&tx, target)?;
     tx.commit()?;

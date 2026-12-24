@@ -1036,6 +1036,9 @@ impl App {
             // card's menu seats.)
             }
         }
+        use qimu_core::module_model::{NumberEdit, NumberOrder, plan_number_edit};
+        use qimu_core::semver::Increment;
+        const TIERS: [Increment; 3] = [Increment::Patch, Increment::Minor, Increment::Major];
         // ---- 版本管理: the module's versions ----
         ui.add_space(20.0);
         // The version order the move seats and the merge
@@ -1560,7 +1563,7 @@ impl App {
                 // drafts, the move seats grey at the
                 // wall's ends, and each item fires the
                 // same act or dialog its button fired.
-                const TIERS: [&str; 3] = ["patch", "minor", "major"];
+
                 // 菜单节点懒构建（perf P2）：合并子菜单
                 // O(V) 标签与节点树只在右键帧/菜单已打开
                 // 时构建；右键先选中在门内同帧照常触发。
@@ -1673,6 +1676,12 @@ impl App {
                     // 2026-12-11): rename rides the same
                     // group-input modal as the other text
                     // operations, seeded with the current name.
+                    if version_ops_visible {
+                        if !is_draft {
+                            version_nodes.push(CardMenuNode::item(511, tr("修订版本号")));
+                        }
+                        version_nodes.push(CardMenuNode::item(512, tr("撤销上次版本号修订")));
+                    }
                     version_nodes.push(CardMenuNode::item(507, tr("重命名")));
                     // Republish (ruling 2026-12-21, 我方
                     // 新增): a formal version's content
@@ -1794,20 +1803,21 @@ impl App {
                     Some(n) if n == 600 + SIX_DELETE => {
                         acts.push(CanonicalAct::TrashVersion(vid.clone()));
                     }
-                    Some(n) if (100..103).contains(&n) => {
-                        acts.push(CanonicalAct::Formalize {
-                            version_id: vid.clone(),
-                            increment: TIERS[n - 100],
-                        });
+                    Some(511) => {
+                        cu.number_prompt = Some((vid.clone(), NumberEdit::Rename {
+                            number: cu.versions[idx].number.clone().unwrap_or_default(),
+                        }));
                     }
-                    Some(n) if (200..203).contains(&n) && idx > 0 && idx < order.len() => {
-                        let mut ids = order.clone();
-                        ids.swap(idx, idx - 1);
-                        acts.push(CanonicalAct::MoveVersion {
-                            version_id: vid.clone(),
-                            ordered_ids: ids,
-                            increment: Some(TIERS[n - 200]),
-                        });
+                    Some(512) => cu.number_prompt = Some((vid.clone(), NumberEdit::Undo)),
+                    Some(n) if (100..103).contains(&n) => {
+                        cu.number_prompt = Some((vid.clone(), NumberEdit::Place {
+                            slot: idx, increment: TIERS[n - 100], number: None,
+                        }));
+                    }
+                    Some(n) if (200..203).contains(&n) && idx > 0 => {
+                        cu.number_prompt = Some((vid.clone(), NumberEdit::Place {
+                            slot: idx - 1, increment: TIERS[n - 200], number: None,
+                        }));
                     }
                     Some(210) if idx > 0 && idx < order.len() => {
                         let mut ids = order.clone();
@@ -1819,13 +1829,9 @@ impl App {
                         });
                     }
                     Some(n) if (300..303).contains(&n) && idx + 1 < order.len() => {
-                        let mut ids = order.clone();
-                        ids.swap(idx, idx + 1);
-                        acts.push(CanonicalAct::MoveVersion {
-                            version_id: vid.clone(),
-                            ordered_ids: ids,
-                            increment: Some(TIERS[n - 300]),
-                        });
+                        cu.number_prompt = Some((vid.clone(), NumberEdit::Place {
+                            slot: idx + 1, increment: TIERS[n - 300], number: None,
+                        }));
                     }
                     Some(310) if idx + 1 < order.len() => {
                         let mut ids = order.clone();
@@ -2371,46 +2377,94 @@ impl App {
                 cu.page_merge_pick = None;
             }
         }
-        // The formal move's renumber tier pick (tail line
-        // A): the seam drop's computed order stands in
-        // version_move_pick; the three tiers are the menu
-        // 上移/下移 submenu's own, and the pick fires the
-        // same MoveVersion act. Every dismissal cancels
-        // the move -- the wall order never changed.
-        if let Some((version_id, new_order)) = cu.version_move_pick.clone() {
-            let mut picked: Option<&'static str> = None;
+        // A seam drop or same-module paste shares the menu's preview.
+        if let Some((id, new_order)) = cu.version_move_pick.take() {
+            if let Some(slot) = new_order.iter().position(|v| v == &id) {
+                cu.number_prompt = Some((id, NumberEdit::Place {
+                    slot, increment: Increment::Patch, number: None,
+                }));
+            }
+        }
+        if let Some((id, mut edit)) = cu.number_prompt.take() {
+            let expected: NumberOrder = cu.versions.iter()
+                .map(|v| (v.id.clone(), v.number.clone())).collect();
+            let mut submit = false;
+            let undo = matches!(edit, NumberEdit::Undo);
             let resp = crate::modal_kit::show(
                 ui.ctx(),
                 crate::modal_kit::ModalSpec::new(
-                    egui::Id::new("canonical-version-move-tier"),
-                    tr("移动版本"),
+                    egui::Id::new("canonical-number-edit"),
+                    if undo { tr("撤销上次版本号修订") } else { tr("修订版本号") },
                     ChromeIcon::Bell,
-                )
-                .no_icon()
-                .subtitle(tr("移动正式版将按所选档位改号，版本身份保留。"))
-                .width(420.0),
+                ).no_icon().width(480.0),
                 |ui| {
-                    for (label, tier) in [
-                        (tr("小修改"), "patch"),
-                        (tr("大修改"), "minor"),
-                        (tr("新版本"), "major"),
-                    ] {
-                        if crate::modal_kit::choice_row(ui, label, "", false) {
-                            picked = Some(tier);
-                        }
-                        ui.add_space(6.0);
+                    let numbers: std::collections::HashMap<_, _> = expected.iter()
+                        .map(|(key, n)| (key.as_str(), n.as_deref().unwrap_or(tr("草稿")))).collect();
+                    let old = |key: &str| numbers.get(key).copied().unwrap_or("—");
+                    if undo {
+                        ui.label(tr("恢复本模块上次修订前的版本号与排列，包含所有自动调整的版本。"));
+                        submit = crate::modal_kit::footer(ui, tr("撤销"), true);
+                        return;
                     }
+                    ui.label(format!("{}  {}", tr("原版本号"), old(&id)));
+                    match &mut edit {
+                        NumberEdit::Rename { number } => {
+                            ui.label(tr("修改后按版本号自动归位"));
+                            ui.text_edit_singleline(number);
+                        }
+                        NumberEdit::Place { slot, increment, number } => {
+                            let rest: Vec<_> = expected.iter().filter(|r| r.0 != id).collect();
+                            if *slot > rest.len() { ui.label(tr("插入位置已变化")); return; }
+                            let up = rest[..*slot].iter().rev().find_map(|r| r.1.as_deref());
+                            let down = rest[*slot..].iter().find_map(|r| r.1.as_deref());
+                            ui.label(format!("{}  {}      {}  {}", tr("上方版本"), up.unwrap_or("—"),
+                                tr("下方版本"), down.unwrap_or("—")));
+                            if down.is_some() {
+                                ui.horizontal(|ui| {
+                                    for (tier, label) in TIERS.into_iter().zip([tr("小修改"), tr("大修改"), tr("新版本")]) {
+                                        if ui.selectable_label(number.is_none() && *increment == tier, label).clicked() {
+                                            *increment = tier;
+                                            *number = None;
+                                        }
+                                    }
+                                });
+                            }
+                            let mut custom = number.is_some();
+                            if ui.checkbox(&mut custom, tr("自定义版本号")).changed() {
+                                *number = custom.then(String::new);
+                            }
+                            if let Some(text) = number { ui.text_edit_singleline(text); }
+                        }
+                        NumberEdit::Undo => unreachable!(),
+                    }
+                    let preview = plan_number_edit(&expected, &id, &edit);
+                    let mut valid = false;
+                    match preview {
+                        Ok(rows) => {
+                            valid = rows != expected;
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                for (index, (key, label)) in rows.iter().enumerate() {
+                                    if let Some(n) = label {
+                                        if key == &id || old(key) != n {
+                                            let line = format!("{}.   {}  →  {}", index + 1, old(key), n);
+                                            if key == &id { ui.strong(line); } else { ui.label(line); }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Err(message) => { ui.colored_label(ui.visuals().error_fg_color, message); }
+                    }
+                    submit = crate::modal_kit::footer(ui, tr("确认"), valid);
                 },
             );
-            if let Some(increment) = picked {
-                acts.push(CanonicalAct::MoveVersion {
-                    version_id,
-                    ordered_ids: new_order,
-                    increment: Some(increment),
-                });
-                cu.version_move_pick = None;
-            } else if resp.should_close() {
-                cu.version_move_pick = None;
+            if !resp.should_close() {
+                if submit {
+                    acts.push(CanonicalAct::EditNumber { version_id: id, expected, edit });
+                } else {
+                    cu.number_prompt = Some((id, edit));
+                }
             }
         }
         // The group-input form modal (line WV): the one

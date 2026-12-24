@@ -2232,3 +2232,16 @@
 	单页引用已锁定来源版本，请先恢复整组引用	A single-page reference is locked to its source version; restore the whole-group reference first
 	单页引用已锁定来源版本，如需更换版本请先恢复整组引用	A single-page reference is locked to its source version; to change its version, restore the whole-group reference first
 	单页引用不能设置整组页序，请先恢复整组引用	A single-page reference cannot take a whole-group page order; restore the whole-group reference first
+	合并将移除来源模块。正式版按最后改号时间从新到旧排列，草稿按创建时间插入，固定引用保留。	The source module will be removed. Versions are sorted by last number edit, newest first. Drafts use creation time. Fixed references are preserved.
+	迁入全部版本后的顺序	Order after moving all versions
+	来源	Source
+	目标	Target
+	撤销上次版本号修订	Undo last version number edit
+	已更新版本号	Version numbers updated
+	恢复本模块上次修订前的版本号与排列，包含所有自动调整的版本。	Restore the previous numbers and order for this module, including all automatic adjustments.
+	原版本号	Original version
+	修改后按版本号自动归位	The card will move to its new position automatically.
+	上方版本	Version above
+	下方版本	Version below
+	插入位置已变化	The insertion point has changed
+	自定义版本号	Custom version number
