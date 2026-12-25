@@ -3439,7 +3439,7 @@
     }
 
     #[test]
-    fn follow_latest_overrides_in_use_pin_per_language() {
+    fn follow_latest_follows_in_use_version_per_language() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
@@ -3458,15 +3458,17 @@
         assert_eq!(zh.version.id, "zh200");
         assert!(!zh.fell_back);
 
-        // Pinned at the English 1.0.0: follow-latest still
-        // presents the newest formal per language (user
-        // ruling 2026-12-24: 点击保持最新就是保持最新);
-        // the pin governs module surfaces only.
+        // In-use set to the English 1.0.0: follow-latest
+        // presents the in-use version even for Chinese
+        // (user ruling 2026-12-25: 保持最新跟随在用版，
+        // 在用优先于全局最新), reported in the language
+        // the in-use version actually carries — here the
+        // base order reaches English, so fell_back stands.
         set_module_in_use_pin(&mut conn, "m", "en100").unwrap();
         let zh = latest_active_formal_version_for_language(&conn, "m", "zh", &base).unwrap().unwrap();
-        assert_eq!(zh.version.id, "zh200");
-        assert_eq!(zh.language, "zh");
-        assert!(!zh.fell_back);
+        assert_eq!(zh.version.id, "en100");
+        assert_eq!(zh.language, "en");
+        assert!(zh.fell_back);
         let en = latest_active_formal_version_for_language(&conn, "m", "en", &base).unwrap().unwrap();
         assert_eq!(en.version.id, "en100");
         assert_eq!(en.language, "en");

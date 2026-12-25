@@ -560,13 +560,14 @@ impl App {
         let pairs = canonical_pair_entries(&stored, &resolved);
         let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
         rows[i] = canonical_toggled_entry(&pairs[i].0, &pairs[i].1);
-        // Two-way toggle (user ruling 2026-12-24):
+        // Two-way toggle (user rulings 2026-12-24/25):
         // clicking 保持最新 IS follow-latest — core
-        // resolution presents the newest formal per
-        // language even while the module's in-use pin
-        // names an older version, no lock fallback and
-        // no error note; clicking again locks onto the
-        // presented latest (canonical_toggled_entry).
+        // resolution follows the module's in-use version
+        // when one is set in #31 (在用优先于全局最新),
+        // otherwise the newest formal per language; no
+        // lock fallback and no error note. Clicking
+        // again locks onto the presented version
+        // (canonical_toggled_entry).
         if self.canonical_commit_entries(&index_id, rows, "切换条目策略") {
             let branch = self.index.canonical_branch.clone();
             let after = self.canonical_stored_entries_on(&index_id, &branch);
