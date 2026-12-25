@@ -122,6 +122,13 @@ craft-cfb = { path = "vendor/craft-libs/crates/cfb" }
 craft-pptx = { path = "vendor/craft-libs/crates/pptx" }
 craft-pdf = { path = "vendor/craft-libs/crates/pdf" }
 
+# Rust 1.101 稳定 profile.trim-paths（RFC 3127）：正式包（release）
+# 去除二进制 / panic / debuginfo / 诊断中的构建机绝对路径（隐私 +
+# 可复现）。"all" = object + diagnostics；staging inherits release，
+# 试用包与 check-rust 诊断路径同口径（诊断显相对路径）。
+[profile.release]
+trim-paths = "all"
+
 # Informal trial packages (user ruling 2026-11-24): build speed
 # over squeeze — opt-level 2, many codegen units, no LTO. The
 # build-windows workflow compiles the client with this profile;

@@ -1,0 +1,18 @@
+# 工具链钉版单源（用户 2026-12-25 令升级 Rust 1.101.0）。
+#
+# workflow 里 dtolnay/rust-toolchain 只把 "1.95" 设为 rustup default，
+# 不设目录 override；rustup 优先级中本文件高于 default，故 CI 与本地
+# 在仓内一律切到 1.101.0（未装时首次 cargo/rustc 调用自动安装）。
+# workflow 的 1.95 钉版待有 Workflows 写权限时清理（改 1.101.0 或
+# 删钉版靠本文件）；清理前每 job 会多下载一份用不上的 1.95。
+#
+# components/targets 按 CI 实际需要取最小集：module-model 装 rustfmt；
+# check-rust / build-windows / build-server-windows 交叉
+# x86_64-pc-windows-gnu，其 std 必须随 1.101.0 一并装，否则交叉
+# check 缺 std。clippy 无 CI 使用，不装；x86_64-unknown-linux-gnu
+# 是 CI 宿主 target，host std 已含，不单列。
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["rustfmt"]
+targets = ["x86_64-pc-windows-gnu"]
